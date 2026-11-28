@@ -75,6 +75,36 @@ public class PlayerDataStore {
     private final Set<UUID> difficultWordsReadComplete;
 
     /**
+     * R-49：{@code lastReviewTimeCache} / {@code reviewCountCache} 里的条目是否来自
+     * <b>一次完整成功的读</b>（{@link #loadPlayerData} 的两段 fill 都跑通）。
+     *
+     * <p><b>为什么不能再靠「map 非 null」判「数据可信」</b>：这两张 map 有<b>六个</b>
+     * 会建空表的创建点 —— {@link #updateWordProgress}（无条件）、{@link #recordReview} /
+     * {@link #seedReview} / {@link #resetReview}（各词一次），以及
+     * {@link #getLastReviewTimes} / {@link #getReviewCounts} 这两个创建式访问器。
+     * 于是「内存里有一张空表」既可能是「这个玩家确实一个复习词都没有」，也可能是
+     * 「谁刚刚 {@code computeIfAbsent} 了一下」。展示路径（{@code %lle_review_due%}）
+     * 必须能区分这两者，否则发布的是编造的事实。
+     *
+     * <p><b>本条修的是哪条具体故障链</b>：{@code /lea reload} → {@code clearCache()} 清空
+     * 两张 map（刻意不重新 load 在线玩家，见 HotReloadManager）→ 5 分钟内复习提醒任务
+     * 对在线玩家调 {@code checkAndNotifyReviews → getDueReviewWords} → 两个
+     * {@code computeIfAbsent} 把空表建回来 → 展示层拿到<b>非 null 的空快照</b> → 显示
+     * 一个看起来完全可信的「0 个待复习」，且因非空被外层缓存冻 30 秒。同时
+     * {@code /le review} 会回「没有待复习的词」——两个错误互相印证。
+     *
+     * <p><b>为什么用标记而不是「miss 时先 load」</b>：{@link #getReviewProgressIfLoaded}
+     * 跑在 PAPI 的主线程路径上，而 {@link #loadPlayerData} 是同步 SELECT 且抢
+     * {@code connectionLock} —— 那正是本次改动要消灭的东西。标记能把「不可信」与
+     * 「可信的 0」分开，同时保持零 IO。
+     *
+     * <p><b>置位必须是「读成功」的全部后置条件</b>，见 {@link #loadPlayerData} 里那一行
+     * 的注释 —— 提前置位或放进 catch，会让读失败后的空壳被当成真值，本字段就失去了
+     * 存在的全部意义。
+     */
+    private final Set<UUID> reviewProgressReadComplete;
+
+    /**
      * B2b（R3-b）：近期已答词窗口 —— 词（小写）→ 最后一次答题的 epoch ms。
      *
      * <p><b>刻意纯内存、不落库</b>：它只是"开局别马上重出刚答过的题"这一交互优化，
@@ -239,6 +269,7 @@ public class PlayerDataStore {
         this.difficultWordsCache = new ConcurrentHashMap<>();
         this.wrongCountCache = new ConcurrentHashMap<>();
         this.difficultWordsReadComplete = ConcurrentHashMap.newKeySet();
+        this.reviewProgressReadComplete = ConcurrentHashMap.newKeySet();
         this.playerNameCache = new ConcurrentHashMap<>();
         this.todayAnswerCountCache = new ConcurrentHashMap<>();
         this.todayAiRoundCache = new ConcurrentHashMap<>();
@@ -761,6 +792,11 @@ public class PlayerDataStore {
                 fillMissing(correctCountCache, playerId, correctMap);
                 fillMissing(incorrectCountCache, playerId, incorrectMap);
                 wordsLoadedOk = true;
+                // R-49：两段复习 fill 都已成功 → 这两张 map 的内容才配得上「完整读过」。
+                // <b>位置是本字段的全部要点</b>：必须在两次 fill 之后，且只在 try 的
+                // 正常路径上 —— 放在方法开头（读还没发生）或放进下面的 catch（读失败了）
+                // 都会把「空壳」认证成真值，展示层随即发布一个假的「0 个待复习」。
+                reviewProgressReadComplete.add(playerId);
             }
 
         }
@@ -1836,17 +1872,32 @@ public class PlayerDataStore {
      * （无拷贝、无分配，PAPI 高频路径可直接调用）。写路径只允许走
      * {@link #recordReview} / {@link #seedReview} / {@link #resetReview}（它们会标脏）。
      *
-     * <p><b>已知的不可分辨边界</b>：「内存里有一张<b>空</b>表」与「这个玩家确实一个复习词
-     * 都没有」在本类内存里<b>同构</b>，本方法无法区分 —— 空表既可能来自
-     * {@link #loadPlayerData} 读到零行，也可能来自任何一次
-     * {@link #getLastReviewTimes} / {@link #getReviewCounts} 的 {@code computeIfAbsent}
-     * （例如每 5 分钟的复习提醒任务会为在线玩家调 {@code getDueReviewWords}）。
-     * 这一半只能由调用方用 {@link #isStatsUnloaded} 兜住「读失败」那一面；剩下的
-     * 「join 预热未完成」窗口是毫秒级的，且此时库里的进度本来也还是空的。
+     * <p><b>三态，而不是两态（R-49 修正）</b>：只判「map 在不在」是不够的。这两张 map
+     * 有<b>六个</b>会建空表的创建点（{@link #updateWordProgress} 无条件建、
+     * {@link #recordReview} / {@link #seedReview} / {@link #resetReview} 各建一次、
+     * 以及 {@link #getLastReviewTimes} / {@link #getReviewCounts} 这两个创建式访问器），
+     * 于是「内存里有一张空表」与「这个玩家确实一个复习词都没有」在内存里<b>同构</b>。
+     * 具体故障链：{@code /lea reload} → {@link #clearCache()} 清空两张 map（同时清掉
+     * {@link #reviewProgressReadComplete}）→ 5 分钟内复习提醒任务对在线玩家调
+     * {@code ReviewScheduler.checkAndNotifyReviews → getDueReviewWords} → 两个
+     * {@code computeIfAbsent} 把空表建回来 → 本方法若只看「map 在不在」就会返回一张
+     * <b>非 null 的空快照</b> → 展示层算出 0 并因非空缓存 30 秒。
+     * 所以「map 存在」之外还必须要求 {@link #reviewProgressReadComplete}：
+     * 该玩家这两张 map 的内容来自一次<b>完整成功的</b> {@link #loadPlayerData}。
+     *
+     * <p><b>这条判据与 {@link #isStatsUnloaded} 不重复</b>：后者管「读失败」，本字段管
+     * 「<b>没读过</b>」（reload 清空后从未重载 / 空表由写路径建出）。两个失效来源不同，
+     * 必须各有一条判据 —— 只有 isStatsUnloaded 时，本条故障链（读成功过、但随后被清空
+     * 又由写路径建表）完全不在它的射程内。
+     *
+     * <p><b>已知的残余窗口</b>：join 预热的 {@code loadPlayerData} 是异步的，在它跑完之前
+     * 本方法返回 {@code null}（未知），展示层显示空串而不是 0。这个窗口是毫秒级，
+     * 且此时库里的进度本来也还没进内存 —— 显示「不知道」是对的。
      *
      * @param playerId 玩家 UUID；{@code null} 返回 {@code null}（不抛）
-     * @return 两张 map 的只读快照；{@code null} = 该玩家的复习数据不在内存
-     *         （从未载入 / 已下线 / 读失败后从未补过 —— 一律「未知」，调用方不得当成 0）
+     * @return 两张 map 的只读快照；{@code null} = 该玩家的复习数据不可信
+     *         （从未载入 / 已下线 / reload 后未重载 / 空表由写路径建出 —— 一律「未知」，
+     *         调用方不得当成 0）
      */
     public ReviewProgressSnapshot getReviewProgressIfLoaded(UUID playerId) {
         if (playerId == null) {
@@ -1860,6 +1911,11 @@ public class PlayerDataStore {
         Map<String, Integer> reviewCounts = reviewCountCache.get(playerId);
         if (reviewCounts == null) {
             // 半加载状态（两段 fill 不是原子的）：任一缺失都算未知，不用另一张的空表凑数。
+            return null;
+        }
+        // R-49：map 存在 ≠ 内容可信 —— 空表可能刚由 computeIfAbsent 建出（见 javadoc 的
+        // 故障链）。只有 loadPlayerData 的两段 fill 都成功过，这两张表才配被当成真值。
+        if (!reviewProgressReadComplete.contains(playerId)) {
             return null;
         }
         return new ReviewProgressSnapshot(Collections.unmodifiableMap(lastReviewTimes),
@@ -2086,6 +2142,7 @@ public class PlayerDataStore {
         difficultWordsCache.remove(playerId);
         wrongCountCache.remove(playerId);
         difficultWordsReadComplete.remove(playerId); // r10-s16dc-02：随缓存一起作废
+        reviewProgressReadComplete.remove(playerId); // R-49：同理 —— 两张复习 map 已被清空
         playerNameCache.remove(playerId);
         // Round 17：这两行的 remove 是<b>安全</b>的 —— 两套计数器现在都有 DB 真源
         // （{@code daily_answer_counters} / {@code ai_round_counters}），下次
@@ -2163,6 +2220,7 @@ public class PlayerDataStore {
             difficultWordsCache.remove(id);
             wrongCountCache.remove(id);
             difficultWordsReadComplete.remove(id);
+            reviewProgressReadComplete.remove(id); // R-49：两张复习 map 同时被摘掉
             playerNameCache.remove(id);
             todayAnswerCountCache.remove(id);
             todayAiRoundCache.remove(id);
@@ -2196,6 +2254,7 @@ public class PlayerDataStore {
         difficultWordsCache.clear();
         wrongCountCache.clear();
         difficultWordsReadComplete.clear(); // r10-s16dc-02：reload 后须重新读到 DB 才准开删除方向
+        reviewProgressReadComplete.clear(); // R-49：同上 —— clearCache 之后谁也没再读过 DB
         playerNameCache.clear();
         conversationCountCache.clear(); // R-28
         wrongBookClearedCache.clear(); // Phase 3 S-A（H11）

@@ -222,6 +222,96 @@ class ReviewSchedulerBehaviorTest {
         assertTrue(farOut.contains("melon"), "远超档位的词仍应落到 mastered 池并 due");
     }
 
+    /**
+     * <b>R-49：档位下界</b> —— {@code review_count} 为负时不得数组越界。
+     *
+     * <p>负数的来源<b>不是</b>应用层（{@code resetReview} 是 {@code put(0)} 而不是减一，
+     * {@code recordReview} 是 {@code merge(+1)}），只可能是 DB 被手工改坏 / 迁移残留 /
+     * 别的进程写了非法值。但后果不是「这个词算错」这么轻：本方法是两个出口共用的
+     * 唯一判据，越界会
+     * ① 让 PAPI 路径每 30 秒刷一条与真实原因无关的 WARNING，
+     * ② 让 {@code checkAndNotifyReviews} 带着异常退出 —— <b>Bukkit 的 repeating task
+     * 一旦抛出就被取消</b>，复习提醒永久停摆。
+     *
+     * <p>夹具刻意<b>不</b>只放一个负数词：那样「全都不 due」也能让 {@code assertDoesNotThrow}
+     * 变绿（假绿形态「闸门未触及」）。这里同时放一个正常到期的词作为对照组，证明循环
+     * 真的跑完了，而不是提前退出。
+     *
+     * <p><b>变异指向</b>：删掉 {@code Math.max(reviewCount, 0)}（恢复成裸下标），
+     * 本用例立刻以 {@link ArrayIndexOutOfBoundsException} 变红。
+     */
+    @Test
+    @DisplayName("reviewCount 为负 → 按档位 0 处理，不越界，且循环照常跑完")
+    void negativeReviewCountIsClampedToFirstInterval() {
+        ReviewScheduler scheduler = newScheduler();
+
+        // 脏数据：-1 / -7 / Integer.MIN_VALUE 三种负值都要扛住。
+        lastReviewTimes.put("apple", now() - 2 * HOUR);
+        reviewCounts.put("apple", -1);
+        lastReviewTimes.put("pear", now() - 2 * HOUR);
+        reviewCounts.put("pear", -7);
+        lastReviewTimes.put("plum", now() - 2 * HOUR);
+        reviewCounts.put("plum", Integer.MIN_VALUE);
+
+        // 对照组：证明循环真的跑完了（否则上面三条「不抛」什么都不说明）。
+        lastReviewTimes.put("melon", now() - 2 * HOUR);
+        reviewCounts.put("melon", 0);
+
+        List<String> due = noThrow(
+                () -> scheduler.getDueReviewWords(UUID.randomUUID()),
+                "reviewCount 为负时抛了 —— 档位下标只判了上界。生产上这会让复习提醒任务"
+                        + "（Bukkit repeating task）被永久取消，而日志里只有一条与真实原因无关的堆栈");
+
+        // 负数按档位 0（1h）处理 → 2 小时前必然到期。这条同时钉住「钳到 0」而不是
+        // 「钳到 mastered 池」（后者是 30 天，2 小时前不会 due）。
+        assertTrue(due.contains("apple"), "reviewCount=-1 应按档位 0（1h）判定 → 应 due");
+        assertTrue(due.contains("pear"), "reviewCount=-7 同上");
+        assertTrue(due.contains("plum"), "reviewCount=Integer.MIN_VALUE 同上");
+        assertTrue(due.contains("melon"), "对照组失败：循环根本没跑，上面三条是假绿");
+    }
+
+    /**
+     * 负值钳到档位 0 的<b>方向性</b>证明：若钳到 mastered 池（30 天），2 小时前的词
+     * 不会 due；若钳到档位 0（1h），会 due。上一条用例只断言「due」，理论上「钳到任意
+     * ≤1h 的档位」都能满足 —— 本条用 59 分钟前（未到 1h）的词把方向钉死：
+     * 钳到档位 0 时它<b>不该</b> due，钳到比 1h 更短或「一律 due」的实现会红。
+     */
+    @Test
+    @DisplayName("负值钳到档位 0 的方向性：59 分钟前 + reviewCount=-1 → 不 due（不是 30 天池）")
+    void negativeReviewCountUsesFirstIntervalNotMasteredPool() {
+        ReviewScheduler scheduler = newScheduler();
+
+        lastReviewTimes.put("apple", now() - TimeUnit.MINUTES.toMillis(59));
+        reviewCounts.put("apple", -1);
+
+        assertFalse(scheduler.getDueReviewWords(UUID.randomUUID()).contains("apple"),
+                "59 分钟前 + reviewCount=-1 就 due 了 —— 说明负值被钳到了比档位 0 更短的东西。"
+                        + "钳到 mastered 池（30 天）则相反（永远不会 due），两者都必须红");
+
+        // 61 分钟前必须 due —— 证明确实用的是档位 0（1h）而不是某个更大的值。
+        lastReviewTimes.put("apple", now() - TimeUnit.MINUTES.toMillis(61));
+        assertTrue(scheduler.getDueReviewWords(UUID.randomUUID()).contains("apple"),
+                "61 分钟前应 due —— 说明负值确实按档位 0（1h）判定");
+    }
+
+    /**
+     * {@code reviewCount == 0} 是<b>合法值</b>（{@code intervals[0]} = 1h），钳制不得把它
+     * 一起拦掉。这条防的是「为了防负数顺手写成 {@code <= 0}」那类过度修复 ——
+     * 那会让所有新学的词（{@code seedReview} 写的就是 0）永远不再到期。
+     */
+    @Test
+    @DisplayName("reviewCount == 0 必须照常按 intervals[0] 判定（钳制不能把 0 也拦掉）")
+    void zeroReviewCountStillUsesFirstInterval() {
+        ReviewScheduler scheduler = newScheduler();
+
+        lastReviewTimes.put("apple", now() - 2 * HOUR);
+        reviewCounts.put("apple", 0);
+
+        assertTrue(scheduler.getDueReviewWords(UUID.randomUUID()).contains("apple"),
+                "reviewCount=0（seedReview 的初值）被当成非法值拦掉了 —— "
+                        + "所有新学的词都会永远不再到期，复习系统对新人静默失效");
+    }
+
     // ==================================================================
     // 3. 正常艾宾浩斯算术：到期两侧各一条
     // ==================================================================

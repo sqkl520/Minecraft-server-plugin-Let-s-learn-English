@@ -648,6 +648,106 @@ class PapiRawPlaceholderTest {
         assertEquals("0", plain("review_due"));
     }
 
+    /**
+     * <b>D4e：离线目标的 review_due 必须仍然给真实数字</b> —— 隐私门<b>不能</b>改成
+     * fail-closed 的 {@code getProfileSettingsReadOnly}。
+     *
+     * <p>这条不是「顺手钉一下」，而是一次<b>被考虑过并否决</b>的改动留下的证据。
+     * 那个想法是：{@code ReviewScheduler.checkAndNotifyReviews} 读隐私位用的是
+     * {@code getProfileSettingsReadOnly}（纯内存、miss 即最严），而本类用的是
+     * {@code loadProfileSettingsForDisplay}（miss 时同步查一行）—— 把 review_due 也
+     * 统一过去似乎能顺手省掉那次 SELECT。
+     *
+     * <p><b>但两处的语境不等价</b>：{@code checkAndNotifyReviews} 遍历的是
+     * {@code Bukkit.getOnlinePlayers()}，在线玩家的 profile 缓存一定是热的；而 PAPI 的
+     * 目标可以是<b>离线</b>玩家（榜单全息字、别的插件 /papi parse），而
+     * {@code profileSettingsCache} 在 quit 时就被 {@code unloadProfileSettings} 删键 ——
+     * 离线目标必然 miss。fail-closed 会让「挂 20 个离线玩家的全息字」整块变成
+     * {@code placeholder.private}，而这正是 {@code loadProfileSettingsForDisplay} 存在的
+     * 理由（见它的 javadoc：P1-3 修的就是这个回归）。省一次主键查询换「离线全变已隐藏」
+     * 是错误的方向。
+     *
+     * <p><b>变异指向</b>：把 {@code resolveRequest} 开头那行改成
+     * {@code getProfileSettingsReadOnly}，本用例变红（mock 返回 null → 隐私门 NPE →
+     * resolveCached 的 catch 返回 null，即「不归本扩展管」）。
+     */
+    @Test
+    @DisplayName("D4e：离线目标的 review_due 仍走 loadProfileSettingsForDisplay（不得改成 fail-closed）")
+    void reviewDueKeepsDisplayPrivacyReadForOfflineTargets() {
+        installRealReviewScheduler();
+        Map<String, Long> times = new java.util.HashMap<>();
+        Map<String, Integer> counts = new java.util.HashMap<>();
+        times.put("apple", hoursAgo(2)); // 档位 0 = 1h → 到期
+        counts.put("apple", 0);
+        reviewDataInMemory(times, counts);
+        when(store.isStatsUnloaded(TARGET_ID)).thenReturn(false);
+
+        // 关键夹具：让「只读版」返回生产上它<b>真的</b>会返回的东西 ——
+        // 离线目标必然 miss 时的隐私最严副本（showInSquare/showResults 全 false）。
+        // 不桩的话 mock 返回 null，变异验证只会得到一条 NPE，看不出真正的症结；桩上之后
+        // 「换成 getProfileSettingsReadOnly」会得到隐私文案（错误的产品行为），
+        // 与本用例期望的 "1" 形成清晰对照。
+        when(store.getProfileSettingsReadOnly(TARGET_ID))
+                .thenReturn(PlayerDataStore.ProfileSettings.unresolvedFallback());
+
+        // plain() 走的就是「目标离线」的入口（offlineTarget，isOnline=false）。
+        assertEquals("1", plain("review_due"),
+                "离线目标的待复习词数变成了「已隐藏」或 null —— 说明隐私门被换成了 "
+                        + "getProfileSettingsReadOnly（缓存只在在线时存在，离线必然 miss → "
+                        + "fail-closed）。这会让榜单全息字整块变隐私文案，是 P1-3 修过的回归");
+
+        // 同时把这个占位符的真实成本钉在注释级事实上：整条路径确实有<b>一次</b>隐私读，
+        // 而外层 30s 缓存把它的频率限制在「每个 (目标, 视角, 语言) 每 30 秒一次」。
+        // 所以「review_due 零 SELECT」这句话只对 ReviewScheduler 那一层成立。
+        verify(store, org.mockito.Mockito.atLeastOnce()).loadProfileSettingsForDisplay(TARGET_ID);
+        // 反向锚点：不得走只读版（走了就说明有人把门换掉了，本用例上一条会先红，
+        // 这一条让失败信息更直接）。
+        verify(store, never()).getProfileSettingsReadOnly(TARGET_ID);
+    }
+
+    /**
+     * <b>D4f：隐私翻转的 30 秒窗口是已知边界，必须被显式钉住而不是靠人记住。</b>
+     *
+     * <p>{@link #cache} 的键是 {@code playerId|params|self/other|lang}，<b>不含目标的
+     * 隐私位</b>。于是玩家把 {@code showResults} 从 true 翻成 false 之后，之前算好并缓存
+     * 的那个数字还会被继续供应最多 30 秒。改前 {@code review_due} 是「一律不缓存」，
+     * 所以这个窗口是 R-49 新引入的 —— 必须写进注释与 CHANGELOG，并且有用例证明
+     * 「它确实存在、确实只有 30 秒、且不需要人去猜」。
+     *
+     * <p>为什么接受而不是消灭：① 30 秒且需要窗口内刚好有他人解析过；② 它只延迟隐私
+     * <b>收窄</b>，不是永久旁路；③ {@code score} / {@code words} / {@code accuracy} /
+     * {@code duel_wins} 等同一个 {@link #cache} 里的全部占位符本来就是这个语义，
+     * review_due 没有引入新东西。消灭它要把「目标隐私位」纳入缓存键，那是全类量级的改造。
+     *
+     * <p><b>变异指向</b>：若将来有人给 {@link #cache} 的键加上隐私位，第二条断言会变红 ——
+     * 那时应把本用例改成断言「翻转后立刻生效」，并同步更新注释与 CHANGELOG。
+     */
+    @Test
+    @DisplayName("D4f：隐私翻转后最长 30 秒内旧数字仍可见（已知边界，显式钉住）")
+    void reviewDueKeepsAThirtySecondPrivacyFlipWindow() {
+        installRealReviewScheduler();
+        Map<String, Long> times = new java.util.HashMap<>();
+        Map<String, Integer> counts = new java.util.HashMap<>();
+        times.put("apple", hoursAgo(2));
+        counts.put("apple", 0);
+        reviewDataInMemory(times, counts);
+        when(store.isStatsUnloaded(TARGET_ID)).thenReturn(false);
+
+        // ① 公开态：他人读到真实数字（无头 PlayerDataStore.ProfileSettings 默认公开）。
+        assertEquals("1", other("review_due"), "前置：公开态应读到真实数字");
+
+        // ② 翻转隐私位、<b>不清缓存</b> —— 旧数字仍在（这就是那 30 秒窗口）。
+        profileSettings.setShowResults(false);
+        assertEquals("1", other("review_due"),
+                "隐私翻转后旧数字立刻消失了 —— 说明缓存键里已经含隐私位。若这是有意的改造，"
+                        + "请同步改本用例的断言、该 case 的注释与 CHANGELOG 的已知边界条目");
+
+        // ③ TTL 到期（等价于清缓存）后必须变成隐私文案 —— 证明窗口确实有界。
+        clearOuterCache();
+        assertEquals(PRIVATE, other("review_due"),
+                "清掉外层缓存后必须立刻走隐私门 —— 否则就不是「30 秒延迟」而是永久旁路");
+    }
+
     @Test
     @DisplayName("D5：新占位符未被误判为未知键（回归：isKnownParams 是唯一真相源）")
     void newKeysAreNotTreatedAsUnknown() {

@@ -8,6 +8,22 @@
 
 - **`ReviewProgressSnapshotContractTest`：补上一条被 mock 挡住的、从来没被执行过的不变量** PAPI 侧的测试把 `PlayerDataStore` 整个 mock 掉、直接桩 `getReviewProgressIfLoaded` 的返回值，于是「本方法用的是 `get()` 还是 `computeIfAbsent`」这件事**从未被任何测试执行过**。变异验证当场证实：把 `get()` 改回 `computeIfAbsent`（正是让已下线玩家显示假「0 个待复习」的那个改动），整套 2076 个测试**仍然全绿**。新测试用**真实 `PlayerDataStore` 实例**（`databaseManager` 传 null——本方法契约是纯内存读，一旦开始碰库会立刻炸出来）跑真实实现，断言 miss 之后两张私有 map **必须仍然为空**，并覆盖半加载返回未知、只读视图、空表=已确认零 这三个边界。补上之后同一变异立刻变红。教训：**mock 掉被测方法本身，等于把一个实现细节变成不可证伪的假设**——那个桩断言的是「我返回了 null」，而不是「它在 miss 时不建条目」。
 
+### Fixed
+
+- **`/lea reload` 之后在线玩家的 `%lle_review_due%` 会显示一个看起来完全可信的假「0」** 这是上一版把 `review_due` 从空串改成真实数字时引入的回归（改前它恒返回空串，假的 0 显示不出来）。完整故障链：玩家在线且有 30 个待复习词 → 管理员 `/lea reload` → `HotReloadManager` 调 `PlayerDataStore.clearCache()` 清空两张复习 map（那里**没有**任何「重新 load 在线玩家」的调用，只有 save）→ 5 分钟内的复习提醒任务（`LetsLearnEnglish` 只遍历在线玩家）经 `getDueReviewWords` 走到 `getLastReviewTimes` / `getReviewCounts` 两个 `computeIfAbsent`，把空表**建了回来** → 展示层拿到一张**非 null 的空快照** → 算出 0 并因非空被外层缓存冻 30 秒。同时 `/le review` 回「没有待复习的词」——两个错误互相印证，玩家眼里完全可信。**修法是加一条「复习数据已从库完整读过」的标记**（照 `difficultWordsReadComplete` 的既有造型）：`PlayerDataStore.reviewProgressReadComplete`，只在 `loadPlayerData` 的**两段 fill 都成功之后**置位（放在方法开头或 catch 里都会把空壳认证成真值），在 `clearCache()` / `unloadPlayerData` / `evictOfflinePlayerCaches` 三处与 `difficultWordsReadComplete` 一起清，`getReviewProgressIfLoaded` 在标记缺失时返回 `null`。**为什么用标记而不是「miss 时先 load」**：那个方法跑在 PAPI 的主线程路径上，`loadPlayerData` 是同步 SELECT 且抢 `connectionLock` —— 正是本次改动要消灭的东西；用标记能把「不可信」与「可信的 0」分开，同时保持零 IO。新增 `ReviewProgressReadCompleteTest`（真 SQLite，4 例）：`clearCache` 后提醒任务建回空表必须仍是未知、读失败不得置位、`unloadPlayerData` / `evictOfflinePlayerCaches` 必须清标记。三条变异全部被抓到（删 `clearCache` 的 clear → 1 例红；置位挪进 catch → 4 例红；删读侧判据 → 5 例红）。
+
+- **`review_count` 为负会抛 `ArrayIndexOutOfBoundsException`，把复习提醒任务永久打死** `ReviewScheduler.computeDueWords` 的档位下标只判了上界（`reviewCount >= reviewIntervalsSize` → mastered 池），下界缺失。负数不是应用层产生的（`resetReview` 是 `put(0)` 而非减一，`recordReview` 是 `merge(+1)`），只可能是 DB 被手工改坏 / 迁移残留 / 别的写路径，但后果被本次改动放大了 —— 判据现在是两个出口共用：`getDueReviewCountReadOnly` 抛 → PAPI 的 `catch (RuntimeException)` 接住 → 每 30 秒刷一条与真实原因无关的 WARNING（null 永不缓存）；`getDueReviewWords` 抛 → `checkAndNotifyReviews` 带着异常退出 → **Bukkit 的 repeating task 一旦抛出就被取消** → 复习提醒永久停摆。现补 `Math.max(reviewCount, 0)`：`0` 是合法值（`intervals[0]` = 1h）不能拦，负数按**档位 0** 处理 —— 这是唯一自愈的方向（该词很快再次到期被复习一次，`merge(+1)` 就把脏数据抬到 0；钳到 mastered 池会静默压制提醒一个月，跳过则等于静默丢弃）。新增 3 条用例：三种负值（含 `Integer.MIN_VALUE`）不越界且循环跑完、负值确实按 1h 档而非 30 天池判定、`reviewCount == 0` 不被过度修复拦掉。变异（删掉 `Math.max`）被其中 2 例抓到。
+
+- **`%lle_review_due%` 的 javadoc 声称「纯内存，零 SELECT」，对占位符整体不成立** `getDueReviewCountReadOnly` 本身确实零 SELECT，但 `resolveRequest` 在它**之前**已经做过一次隐私门读取（`loadProfileSettingsForDisplay`），那一步在 `profileSettingsCache` miss 时是同步 `SELECT ... FROM player_profiles`。而该缓存只覆盖在线玩家（quit 时 `unloadProfileSettings` 删键），所以一块展示 20 个**离线**玩家的全息字每次刷新都会为每个目标各查一次。这不是本次改动引入的（改前该键也一律不缓存），但两处 javadoc 的说法是错的，已如实改成「方法本身零 SELECT，隐私门那一步可能读一行」。**同时评估并否决了一个看似顺手的改法**：把隐私门换成纯内存的 `getProfileSettingsReadOnly` 与 `ReviewScheduler.checkAndNotifyReviews` 统一。两处语境不等价——提醒任务遍历的是在线玩家（profile 缓存必然是热的），而 PAPI 的目标可以是离线玩家（必然 miss → fail-closed），换了会让离线目标的整块展示变成「已隐藏」，正是 P1-3 修过的回归。新增 `reviewDueKeepsDisplayPrivacyReadForOfflineTargets` 钉住这个决策（变异：换成只读版 → 该例红）。
+
+- **`%lle_review_due%` 的两处注释自相矛盾，其中一条的推理是错的** ①`ReviewScheduler` 曾论证「不加 30s 缓存」，理由写着「加 TTL 会让数字在过期瞬间变空（空串 = 未知）」——但 `resolveCache` 过期后会重跑 `resolveRequest` 拿到内存现值，**不是空串**，这条推理不成立；而 `LLEPapiExpansion.shouldCacheOuter` 恰恰给 `review_due` 加了 30s 外层缓存。现已重写为描述真实设计：本层不加 TTL 是因为成本只有一次内存遍历（无摊销收益）且再叠一层会造成两个不一致的陈旧窗口，而外层施加了 30 秒。②`RESULTS_GATED` 里 `review_due` 的登记注释写「从『预防将来』变成『当下就生效』」——**不准确**：外层缓存的键是 `playerId|params|self/other|lang`，**不含目标的隐私位**，所以隐私开关翻转后最长 30 秒内旧数字仍会被继续供应。现改为准确说法并把该窗口写进本节已知边界（见下）。
+
+### Known Issues
+
+- **`%lle_review_due%` 的隐私开关翻转有最长 30 秒的生效延迟（本次改动新引入的窗口）** `LLEPapiExpansion` 的外层缓存按 `playerId|params|self/other|lang` 分键，不含目标的隐私位。玩家把 `showResults` 从 true 翻成 false 之后，若在翻转前刚好有他人解析过该占位符，那个数字会被继续供应最多 30 秒（反向翻转同理：多显示半分钟「已隐藏」）。改前 `review_due` 是「一律不缓存」，所以这个窗口是本版新引入的。**判定为可接受**：① 只有 30 秒，且需要窗口内刚好有他人解析；② 它只延迟隐私**收窄**，不是永久旁路；③ `score` / `words` / `accuracy` / `duel_wins` 等同一个 `cache` 里的全部占位符本来就是这个语义，`review_due` 没有引入新的隐私层级。消灭它需要把「目标的隐私位」纳入缓存键（并在每次翻转时失效相关条目），属全类量级改造，本次不做。新增 `reviewDueKeepsAThirtySecondPrivacyFlipWindow` 把该边界钉成可执行断言（窗口存在 + 清缓存后必须立刻走隐私门）。
+
+- **PAPI 展示路径对离线目标的隐私读仍是每次刷新一次同步 SELECT（既有成本，非本版引入）** 见上一条 Fixed 的第 3 项。外层 30s 缓存把频率限制在「每个 (目标, 视角, 语言) 每 30 秒一次」，已在 `LLEPapiExpansion` 的类 javadoc 与 `REVIEW_DUE_UNKNOWN` 的说明里如实记录。
+
 ## [1.0.7-r3] — 2026-11-29
 
 > 词库补齐到 1357 词（按 NGSL 词频重排，覆盖了 330 个原本缺席的高频词），

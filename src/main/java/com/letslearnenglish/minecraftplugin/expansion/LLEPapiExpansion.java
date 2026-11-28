@@ -53,9 +53,11 @@ import java.util.concurrent.ConcurrentHashMap;
  *                          aggregate, which must never be read on the calling
  *                          thread)
  *   %lle_review_due%     — words due for review, as a bare integer ("" while
- *                          unknown — the count comes from ReviewScheduler's
- *                          in-memory review maps, never from the DB; see the
- *                          case comment for what "unknown" covers)
+ *                          unknown — the count itself comes from ReviewScheduler's
+ *                          in-memory review maps, never from the DB; note that the
+ *                          privacy gate that runs *before* it still may read one
+ *                          player_profiles row on a cache miss — see
+ *                          {@link #REVIEW_DUE_UNKNOWN})
  *   %lle_season%         — current season number, e.g. "3" ("" when the season
  *                          system is disabled or not started yet)
  *   %lle_season_days_left% — days left in the current season ("" when disabled)
@@ -189,9 +191,18 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
             // 它直接暴露「这个人学过多少个词、进度到哪」，与已在集合里的 words
             // （累计答题词数）是同一族数据。它<b>不</b>属于 streak 那样的「有没有每天来」
             // 活跃度指标 —— 签到天数完全不透露学习内容，待复习词数则几乎是学习档案的切片。
-            // R-49 已接上真实数据源（纯内存读取，见该 case 的注释），所以这条登记从
-            // 「预防将来」变成了「当下就生效」：非本人查看隐藏结果的玩家，他人读到的
-            // 是 placeholder.private 文案而不是真实词数。
+            // R-49 接上真实数据源之后这条登记开始真正<B>拦截</B>（改前它恒为空串，登记
+            // 没有可拦的东西）。<b>但它不是即时生效的，生效上限 30 秒</b> ——
+            // {@link #cache} 的键是 {@code playerId|params|self/other|lang}，<b>不含目标的
+            // 隐私位</b>，所以玩家把 showResults 从 true 翻成 false 之后，最长 30 秒内
+            // 他人仍可能读到翻转前算好并缓存的那个数字（反向翻转同理：多显示半分钟
+            // 「已隐藏」）。这个窗口是可接受的，理由是三条：① 它只有 30 秒，且需要
+            // showResults=true 的那个窗口里刚好有他人解析过该占位符；② 它是<b>单向收窄</b>
+            // 的隐私延迟，不是永久旁路；③ 同类占位符（score / words / accuracy …）本来就是
+            // 同一个窗口（都在 {@link #cache} 里按同样方式分键），review_due 没有引入新的
+            // 隐私语义，只是加入了既有那一档。要消灭它得把「目标的隐私位」纳入缓存键，
+            // 那是全类量级的改造（每次隐私翻转都得能失效所有相关条目），本次刻意不做 ——
+            // 已作为已知边界写进 CHANGELOG。
             "review_due");
 
     private final LetsLearnEnglish plugin;
@@ -271,14 +282,22 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
      * R-48/R-49：{@code %lle_review_due%} 的「还不知道」返回值 —— 空串。
      *
      * <p>它<b>只</b>覆盖「未知」这一种状态：玩家 UUID 缺失、本次会话读取失败
-     * （{@code PlayerDataStore.isStatsUnloaded}）、或该玩家的复习数据不在内存
-     * （从未载入 / 已下线）。<b>已确认的 0 不在此列</b> —— 那必须渲染成 {@code "0"}，
-     * 与 {@link #COINS_UNKNOWN} / {@link #RANK_UNKNOWN} / {@link #DUEL_WINS_UNKNOWN}
-     * 同一条理由：0 是「查过了，确实没有待复习」的结论，用空串表达它会让
-     * 「零待复习的玩家」在计分板上缺一格，而用 0 表达「没读到」则是在发布编造的事实。
+     * （{@code PlayerDataStore.isStatsUnloaded}）、或该玩家的复习数据不可信
+     * （从未载入 / 已下线 / reload 后未重载 —— 由
+     * {@code PlayerDataStore.reviewProgressReadComplete} 判定）。<b>已确认的 0 不在此列</b>
+     * —— 那必须渲染成 {@code "0"}，与 {@link #COINS_UNKNOWN} / {@link #RANK_UNKNOWN} /
+     * {@link #DUEL_WINS_UNKNOWN} 同一条理由：0 是「查过了，确实没有待复习」的结论，用空串
+     * 表达它会让「零待复习的玩家」在计分板上缺一格，而用 0 表达「没读到」则是在发布编造
+     * 的事实。
      *
-     * <p>取值实现见 {@code ReviewScheduler.getDueReviewCountReadOnly}：它只读
-     * {@code PlayerDataStore} 的两张复习 map（纯内存，零 SELECT），不写任何缓存。
+     * <p><b>「零 SELECT」只对取值方法本身成立，对占位符整体不成立</b>：取值走
+     * {@code ReviewScheduler.getDueReviewCountReadOnly}，它只读
+     * {@code PlayerDataStore} 的两张复习 map，零 SELECT。但整条解析路径在它<b>之前</b>
+     * 还有一步隐私门（{@code resolveRequest} 开头的 profile 读取），那一步在隐私缓存
+     * miss 时会同步查一行 {@code player_profiles} —— 目标离线时必然 miss（
+     * {@code unloadProfileSettings} 在 quit 时删键），所以「一块挂 20 个离线玩家的全息字」
+     * 每次刷新都会为每个目标各查一次。本占位符没有引入这条成本（
+     * {@code loadProfileSettingsForDisplay} 是既有的一步），但也不能声称它是零 SELECT。
      */
     private static final String REVIEW_DUE_UNKNOWN = "";
 
@@ -600,7 +619,7 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
     /**
      * R-16 / R-47：本次解析结果是否该进 30s 外层缓存 {@link #cache}。
      *
-     * <p><b>为什么要有这条谓词</strong>（而不是在 resolveCached 里堆 {@code if}）：
+     * <p><b>为什么要有这条谓词</b>（而不是在 resolveCached 里堆 {@code if}）：
      * {@code coins_earned} / {@code rank} / {@code duel_wins} 这三条路径各自持有一份
      * 「值 + TTL + 在途去重」的缓存，未命中时会返回一个<b>暂态占位值</b>；
      * {@code review_due} 没有 TTL 缓存，但同样有「未知 = 空串」这个暂态占位值。
@@ -623,10 +642,17 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
      *       暂态占位值是空串（{@link #REVIEW_DUE_UNKNOWN}），已确认的待复习词数
      *       （含真实的 {@code "0"}）非空。它虽然只是一次内存遍历（不像 rank 那样有后台
      *       补读），仍然必须缓存：否则每次计分板刷新都要重走 {@link #resolveRequest}，
-     *       而它前面是 {@code loadProfileSettingsForDisplay}（隐私缓存 miss 时是同步
-     *       SELECT）—— 正是本类要避免的形状。反过来，<b>未知</b>的空串不能冻 30 秒，
+     *       而它开头那一步无论 {@code isSelfView} 是什么都是
+     *       {@code loadProfileSettingsForDisplay}（隐私缓存 miss 时是同步 SELECT）——
+     *       正是本类要避免的形状。反过来，<b>未知</b>的空串不能冻 30 秒，
      *       否则玩家进服预热完成之后仍要盯着空位半分钟。</li>
      * </ul>
+     *
+     * <p><b>「加 30s 缓存会让数字在过期瞬间变空」这条推理是错的</b>（R-49 订正）：
+     * {@link #resolveRequest} 是<b>每次</b>重跑的，条目过期只意味着重新求值一次，
+     * 求出来的仍是内存现值而不是空串。所以缓存不会制造规律的空白期，它制造的只有
+     * 「最坏 30 秒的陈旧」—— 这是 {@code review_due} 唯一真实的时序代价，也是它
+     * 与 {@code rank} 共享的那一档语义。
      *
      * @param params   占位符参数名（非 null）
      * @param resolved 本次解析出的字符串（非 null）
@@ -802,7 +828,7 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
             }
             case "review_due" -> {
                 // R-49：待复习词数走 ReviewScheduler.getDueReviewCountReadOnly —— 一条
-                // <b>纯内存</b>的读取路径（两个 ConcurrentHashMap 的现值，零 SELECT），
+                // <b>只读内存</b>的取值路径（两个 ConcurrentHashMap 的现值，零 SELECT），
                 // 与复习会话拿到的词列表共用<b>同一段</b>到期判据（computeDueWords），
                 // 所以计分板上的数字与点进复习后实际给的词数不会漂移。
                 //
@@ -814,11 +840,18 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
                 //    一个看起来完全可信的<b>假 0</b>；
                 // ② 它会把自己算出的列表写进 30s 的 dueWordCache —— 展示路径不该顺手
                 //    替复习模块灌缓存条目。
-                // 只读版正是为这两条而存在：不在内存就回答 null（→ 空串），且不写任何缓存。
+                // 只读版正是为这两条而存在：不可信就回答 null（→ 空串），且不写任何缓存。
                 //
-                // null（未知）有三个来源，全部渲染成空串而不是 0：玩家 UUID 缺失、
-                // isStatsUnloaded（本次会话读取失败，内存是空壳）、数据不在内存
-                // （从未载入 / 已下线）。已确认的 0 则照常渲染成 "0"。
+                // null（未知）有四个来源，全部渲染成空串而不是 0：玩家 UUID 缺失、
+                // isStatsUnloaded（本次会话读取失败，内存是空壳）、复习数据未完整读过
+                // （从未载入 / 已下线 / reload 清空后由写路径把空表建回来 —— 由
+                // PlayerDataStore.reviewProgressReadComplete 判定）、以及 DI 半初始化。
+                // 已确认的 0 则照常渲染成 "0"。
+                //
+                // <b>「零 SELECT」只对上面这条取值路径成立，对整条解析路径不成立</b>：
+                // 本方法开头（无论 isSelfView）已经做过一次 loadProfileSettingsForDisplay，
+                // 它在隐私缓存 miss 时是同步 SELECT —— 目标离线时必然 miss。那一步是本类
+                // 既有的成本，不是本占位符引入的，但也别把它算成零。
                 WordManagerImpl wordManager = plugin.getWordManager();
                 ReviewScheduler reviewScheduler =
                         wordManager == null ? null : wordManager.getReviewScheduler();
