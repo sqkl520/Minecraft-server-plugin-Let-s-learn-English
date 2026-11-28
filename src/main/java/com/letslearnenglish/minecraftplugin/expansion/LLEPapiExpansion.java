@@ -4,6 +4,8 @@ import com.letslearnenglish.minecraftplugin.LetsLearnEnglish;
 import com.letslearnenglish.minecraftplugin.config.ConfigManager;
 import com.letslearnenglish.minecraftplugin.core.achievement.Achievement;
 import com.letslearnenglish.minecraftplugin.core.season.SeasonManager;
+import com.letslearnenglish.minecraftplugin.core.word.ReviewScheduler;
+import com.letslearnenglish.minecraftplugin.core.word.WordManagerImpl;
 import com.letslearnenglish.minecraftplugin.data.CheckInData;
 import com.letslearnenglish.minecraftplugin.data.DatabaseManager;
 import com.letslearnenglish.minecraftplugin.data.PlayerDataStore;
@@ -50,7 +52,10 @@ import java.util.concurrent.ConcurrentHashMap;
  *                          below; the wins figure comes from the duel_stats
  *                          aggregate, which must never be read on the calling
  *                          thread)
- *   %lle_review_due%     — words due for review (currently always "" — see below)
+ *   %lle_review_due%     — words due for review, as a bare integer ("" while
+ *                          unknown — the count comes from ReviewScheduler's
+ *                          in-memory review maps, never from the DB; see the
+ *                          case comment for what "unknown" covers)
  *   %lle_season%         — current season number, e.g. "3" ("" when the season
  *                          system is disabled or not started yet)
  *   %lle_season_days_left% — days left in the current season ("" when disabled)
@@ -178,14 +183,15 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
             // 一段的 DuelStatsText：他人主页在 hideResults 时整块战绩行不渲染，
             // 连胜行也不渲染。若这里不入集合，隐藏结果的玩家仍能被他人从计分板读到胜场数。
             "duel_wins",
-            // R-48：%lle_review_due% 也入集合。判据沿用上面两条注释给出的那条线 ——
+            // R-48/R-49：%lle_review_due% 也入集合。判据沿用上面两条注释给出的那条线 ——
             // 「是不是答题成绩/学习进度的产物」，而不是「占位符名字好不好听」。
             // 待复习词数来自 word_progress 的复习种子（词 + 上次复习时间 + 复习次数），
             // 它直接暴露「这个人学过多少个词、进度到哪」，与已在集合里的 words
             // （累计答题词数）是同一族数据。它<b>不</b>属于 streak 那样的「有没有每天来」
             // 活跃度指标 —— 签到天数完全不透露学习内容，待复习词数则几乎是学习档案的切片。
-            // 当前该占位符恒返回空串（见 REVIEW_DUE_UNKNOWN），入集合不改变今日行为；
-            // 但这条判据必须先落子，否则将来接上真实数据源时它就是一个静默的旁路。
+            // R-49 已接上真实数据源（纯内存读取，见该 case 的注释），所以这条登记从
+            // 「预防将来」变成了「当下就生效」：非本人查看隐藏结果的玩家，他人读到的
+            // 是 placeholder.private 文案而不是真实词数。
             "review_due");
 
     private final LetsLearnEnglish plugin;
@@ -262,12 +268,17 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
     private static final int DUEL_WINS_CACHE_MAX_ENTRIES = 2000;
 
     /**
-     * R-48：{@code %lle_review_due%} 的恒定返回值 —— 空串。
+     * R-48/R-49：{@code %lle_review_due%} 的「还不知道」返回值 —— 空串。
      *
-     * <p>这不是「暂时没实现所以先空着」的占位，而是<b>刻意选定的正确行为</b>，理由见
-     * {@link #resolveRequest} 里该 case 的注释。
-     * 将来若 {@code ReviewScheduler} 补上「只读缓存、miss 不触发载入」的访问器，
-     * 这里再改成走该访问器 —— 在那之前一个同步查库的实现在本类是不允许的。
+     * <p>它<b>只</b>覆盖「未知」这一种状态：玩家 UUID 缺失、本次会话读取失败
+     * （{@code PlayerDataStore.isStatsUnloaded}）、或该玩家的复习数据不在内存
+     * （从未载入 / 已下线）。<b>已确认的 0 不在此列</b> —— 那必须渲染成 {@code "0"}，
+     * 与 {@link #COINS_UNKNOWN} / {@link #RANK_UNKNOWN} / {@link #DUEL_WINS_UNKNOWN}
+     * 同一条理由：0 是「查过了，确实没有待复习」的结论，用空串表达它会让
+     * 「零待复习的玩家」在计分板上缺一格，而用 0 表达「没读到」则是在发布编造的事实。
+     *
+     * <p>取值实现见 {@code ReviewScheduler.getDueReviewCountReadOnly}：它只读
+     * {@code PlayerDataStore} 的两张复习 map（纯内存，零 SELECT），不写任何缓存。
      */
     private static final String REVIEW_DUE_UNKNOWN = "";
 
@@ -590,9 +601,10 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
      * R-16 / R-47：本次解析结果是否该进 30s 外层缓存 {@link #cache}。
      *
      * <p><b>为什么要有这条谓词</strong>（而不是在 resolveCached 里堆 {@code if}）：
-     * 两条「异步补读」路径（coins / rank）都有同一个形状 —— 它们自己持有一份
-     * 「值 + TTL + 在途去重」的缓存，且未命中时会返回一个<b>暂态占位值</b>。
-     * 把那个暂态值冻进外层 30s 缓存，等于让异步读回来的真值再等一个完整 TTL 才可见。
+     * {@code coins_earned} / {@code rank} / {@code duel_wins} 这三条路径各自持有一份
+     * 「值 + TTL + 在途去重」的缓存，未命中时会返回一个<b>暂态占位值</b>；
+     * {@code review_due} 没有 TTL 缓存，但同样有「未知 = 空串」这个暂态占位值。
+     * 把那个暂态值冻进外层 30s 缓存，等于让真值再等一个完整 TTL 才可见。
      *
      * <ul>
      *   <li>{@code coins_earned}：<b>一律</b>不入外层缓存。它每次解析的成本只有一次
@@ -607,10 +619,13 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
      *       已确认的胜场数（含真实的 {@code "0"}）非空。判据复用同一条「是否为空串」，
      *       因为「0 场」是一个<b>非空</b>的确定性结论，必须能够进缓存（否则零胜玩家
      *       每次刷新都重走一次 resolveRequest）。</li>
-     *   <li>{@code review_due}（R-48）：<b>一律</b>不入外层缓存。它恒定返回空串
-     *       （见 {@link #REVIEW_DUE_UNKNOWN}），缓存它只是往 5000 条上限里塞无效条目，
-     *       还会让将来「接上真实数据源」的那次改动必须记得同步改本方法 ——
-     *       一个恒为空的结论没有缓存的必要。</li>
+     *   <li>{@code review_due}（R-49）：与 {@code rank} / {@code duel_wins} 逐字同款 ——
+     *       暂态占位值是空串（{@link #REVIEW_DUE_UNKNOWN}），已确认的待复习词数
+     *       （含真实的 {@code "0"}）非空。它虽然只是一次内存遍历（不像 rank 那样有后台
+     *       补读），仍然必须缓存：否则每次计分板刷新都要重走 {@link #resolveRequest}，
+     *       而它前面是 {@code loadProfileSettingsForDisplay}（隐私缓存 miss 时是同步
+     *       SELECT）—— 正是本类要避免的形状。反过来，<b>未知</b>的空串不能冻 30 秒，
+     *       否则玩家进服预热完成之后仍要盯着空位半分钟。</li>
      * </ul>
      *
      * @param params   占位符参数名（非 null）
@@ -618,11 +633,13 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
      * @return {@code true} = 可以写入外层 30s 缓存
      */
     private static boolean shouldCacheOuter(@NotNull String params, @NotNull String resolved) {
-        if (params.equals("coins_earned") || params.equals("review_due")) {
+        if (params.equals("coins_earned")) {
             return false;
         }
-        if (params.equals("rank") || params.equals("duel_wins")) {
-            // 空串 = 还不知道（异步读在途/失败），不能冻 30s；非空 = 已确认的结论，可缓存。
+        if (params.equals("rank") || params.equals("duel_wins")
+                || params.equals("review_due")) {
+            // 空串 = 还不知道（异步读在途/失败，或数据不在内存），不能冻 30s；
+            // 非空 = 已确认的结论（含真实的 "0"），可缓存。
             return !resolved.isEmpty();
         }
         return true;
@@ -784,17 +801,32 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
                 return wins == null ? DUEL_WINS_UNKNOWN : String.valueOf(wins);
             }
             case "review_due" -> {
-                // R-48：待复习词数<b>刻意不返回数字</b>，恒为空串。原因是唯一现成的读取入口
-                // （ReviewScheduler.getDueReviewWords）不符合本类的两条不变量：
-                // ① 它 miss 时会读 word_progress（同步 SELECT，抢 connectionLock）——
-                //    正是「主线程不碰 DB」要禁的形状；
-                // ② 它是「读+写」而不是纯读：算出结果后会把 due 列表写回自己的 30s 缓存，
-                //    而 PAPI 是展示路径，不该顺手给别的模块灌缓存条目；
-                // ③ 玩家数据尚未载入时它会把「一张空表」算成「0 个待复习」，而 0 是一个
-                //    看起来可信的假数（与 COINS_UNKNOWN / RANK_UNKNOWN 同一条理由）。
-                // 在 ReviewScheduler 补出「只读缓存、miss 直接返回未知」的访问器之前，
-                // 这个占位符就诚实地空着 —— 空串在计分板上只是一个空位，不误导任何人。
-                return REVIEW_DUE_UNKNOWN;
+                // R-49：待复习词数走 ReviewScheduler.getDueReviewCountReadOnly —— 一条
+                // <b>纯内存</b>的读取路径（两个 ConcurrentHashMap 的现值，零 SELECT），
+                // 与复习会话拿到的词列表共用<b>同一段</b>到期判据（computeDueWords），
+                // 所以计分板上的数字与点进复习后实际给的词数不会漂移。
+                //
+                // 为什么不能走复习会话那条现成入口（{@code ReviewScheduler} 里返回词列表的
+                // 方法）：它有两处会破本类的不变量 ——
+                // ① 它 miss 时会调 {@code PlayerDataStore} 里两个 computeIfAbsent 式的复习
+                //    读取方法，而那两个会给<b>任何</b> UUID 建一张空表；已下线玩家
+                //    （quit 时 unloadPlayerData 清掉了两张 map）因此会被算成「0 个待复习」，
+                //    一个看起来完全可信的<b>假 0</b>；
+                // ② 它会把自己算出的列表写进 30s 的 dueWordCache —— 展示路径不该顺手
+                //    替复习模块灌缓存条目。
+                // 只读版正是为这两条而存在：不在内存就回答 null（→ 空串），且不写任何缓存。
+                //
+                // null（未知）有三个来源，全部渲染成空串而不是 0：玩家 UUID 缺失、
+                // isStatsUnloaded（本次会话读取失败，内存是空壳）、数据不在内存
+                // （从未载入 / 已下线）。已确认的 0 则照常渲染成 "0"。
+                WordManagerImpl wordManager = plugin.getWordManager();
+                ReviewScheduler reviewScheduler =
+                        wordManager == null ? null : wordManager.getReviewScheduler();
+                if (reviewScheduler == null) {
+                    return REVIEW_DUE_UNKNOWN; // DI 半初始化窗口（reload 拆解中）
+                }
+                Integer dueCount = reviewScheduler.getDueReviewCountReadOnly(playerId);
+                return dueCount == null ? REVIEW_DUE_UNKNOWN : String.valueOf(dueCount);
             }
             default -> {
                 // 落到下方 PlayerStats 族（score / words / accuracy / sessions /

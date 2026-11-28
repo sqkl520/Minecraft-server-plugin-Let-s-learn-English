@@ -106,6 +106,14 @@ class ReviewSchedulerBehaviorTest {
         // thenAnswer 而不是 thenReturn：测内会往 map 里 put，必须每次都拿同一个活实例。
         lenient().when(dataStore.getLastReviewTimes(any())).thenAnswer(inv -> lastReviewTimes);
         lenient().when(dataStore.getReviewCounts(any())).thenAnswer(inv -> reviewCounts);
+        // R-49：只读计数走非创建式快照访问器。生产上它与上面两个方法读的是<b>同一批</b>
+        // 缓存实例，所以夹具里也让快照指向同一对 HashMap —— 这样「计数」与「会话词表」
+        // 在夹具层面就是同源的，漂移与否才测得出来。
+        lenient().when(dataStore.getReviewProgressIfLoaded(any()))
+                .thenAnswer(inv -> new PlayerDataStore.ReviewProgressSnapshot(
+                        lastReviewTimes, reviewCounts));
+        // isStatsUnloaded 默认 false（mock 的 boolean 默认值 = 本次会话读成功），
+        // 只有「读失败」用例显式打桩成 true。
     }
 
     /** 与出厂 {@code config.yml} 一致：1h / 6h / 24h / 72h / 168h，mastered 30 天。 */
@@ -443,5 +451,135 @@ class ReviewSchedulerBehaviorTest {
                 .getResourceAsStream("config.yml");
         assertNotNull(in, "bundled config.yml missing from test classpath");
         return YamlConfiguration.loadConfiguration(new InputStreamReader(in, StandardCharsets.UTF_8));
+    }
+
+    // ==================================================================
+    // 7. PAPI 只读计数（getDueReviewCountReadOnly）：三态 / 不漂移 / 不写缓存
+    // ==================================================================
+
+    /**
+     * 三条「未知」判据里最容易被漏掉的那条：<b>数据不在内存</b>。
+     *
+     * <p>为什么它必须是未知而不是 0：{@code getLastReviewTimes} / {@code getReviewCounts}
+     * 用的是 {@code computeIfAbsent}，会给<b>任何</b> UUID 建一张空表。已下线玩家
+     * （{@code unloadPlayerData} 清掉了两张 map）因此会被算成「0 个待复习」——
+     * 一个看起来完全可信的假数。只读版走非创建式快照，miss 就是未知。
+     */
+    @Test
+    @DisplayName("只读计数：复习数据不在内存（已下线 / 从未载入）→ null（未知），不是 0")
+    void readOnlyCountIsUnknownWhenReviewDataIsNotInMemory() {
+        UUID id = UUID.randomUUID();
+        // 复刻生产：quit 的 unloadPlayerData remove 掉两张 map → 快照访问器返回 null。
+        // 覆盖 setUp 里那份「在内存」的活实例桩（本用例要的正是 miss）。
+        when(dataStore.getReviewProgressIfLoaded(id)).thenReturn(null);
+
+        assertNull(newScheduler().getDueReviewCountReadOnly(id),
+                "数据不在内存却数出了数字 —— 已下线玩家会在计分板上显示「0 个待复习」，"
+                        + "而真相是「不知道」（unloadPlayerData 清掉了两张 map）");
+    }
+
+    /**
+     * 第二条未知判据：{@code isStatsUnloaded}。这是「数据<b>在</b>内存但不可信」——
+     * 与上一条的「没有数据」是两个不同的失效来源，必须各自有用例。
+     *
+     * <p>夹具里快照<b>是</b>非 null 且含一个到期词，所以本用例的 null 只可能来自
+     * {@code isStatsUnloaded} 这道门；否则「null 来自快照缺失」会让本用例假绿。
+     */
+    @Test
+    @DisplayName("只读计数：isStatsUnloaded（本次会话读失败，缓存是空壳）→ null（未知）")
+    void readOnlyCountIsUnknownWhenStatsUnloaded() {
+        UUID id = UUID.randomUUID();
+        lastReviewTimes.put("apple", now() - 2 * HOUR);
+        reviewCounts.put("apple", 0);
+        when(dataStore.isStatsUnloaded(id)).thenReturn(true);
+
+        assertNull(newScheduler().getDueReviewCountReadOnly(id),
+                "读失败后的空壳缓存被当成了真值 —— 展示层会发布一个假数字");
+    }
+
+    /**
+     * 已确认的 0 <b>必须</b>能显示成 0。把「未知」实现成「恒返回空串」是最省事的写法，
+     * 但它会让零待复习的玩家在计分板上永远缺一格 —— 与 {@code DUEL_WINS_UNKNOWN}
+     * 的「0 是结论」同一条判据。
+     */
+    @Test
+    @DisplayName("只读计数：数据在内存且无到期词 → 0（已确认的结论，必须能显示 0）")
+    void readOnlyCountIsZeroWhenNothingIsDue() {
+        UUID id = UUID.randomUUID();
+        // 30 分钟前复习、档位 0（1h）→ 还没到期。
+        lastReviewTimes.put("apple", now() - TimeUnit.MINUTES.toMillis(30));
+        reviewCounts.put("apple", 0);
+
+        assertEquals(Integer.valueOf(0), newScheduler().getDueReviewCountReadOnly(id),
+                "0 是「查过了，确实没有待复习」的结论；返回 null 会让零待复习的玩家缺一格");
+    }
+
+    /**
+     * <b>不漂移</b>：同一份夹具下，只读计数必须等于 {@code getDueReviewWords().size()}。
+     *
+     * <p>这是「到期判据只许有一份实现」的行为侧证明 —— 两份循环在各自自洽时都绿，
+     * 只有把两个出口放在同一份数据上对比才能发现分叉（玩家看到「说 3 个、点进去给 2 个」）。
+     * 夹具刻意覆盖全部四条分支：到期 / 未到期 / {@code lastReview<=0} 哨兵 /
+     * mastered 池 / {@code reviewCount} 缺键。
+     */
+    @Test
+    @DisplayName("只读计数与复习会话同源：计数 == getDueReviewWords().size()（判据只有一份）")
+    void readOnlyCountNeverDriftsFromSessionWordList() {
+        UUID id = UUID.randomUUID();
+        lastReviewTimes.put("apple", now() - 2 * HOUR);                      // 1h 档 → due
+        reviewCounts.put("apple", 0);
+        lastReviewTimes.put("pear", now() - TimeUnit.MINUTES.toMillis(30));   // 未到期
+        reviewCounts.put("pear", 0);
+        lastReviewTimes.put("plum", 0L);                                      // 未排程哨兵
+        reviewCounts.put("plum", 0);
+        lastReviewTimes.put("melon", now() - 31 * DAY);                       // mastered 池 → due
+        reviewCounts.put("melon", 5);
+        lastReviewTimes.put("kiwi", now() - 100 * DAY);                       // reviewCount 缺键 → 跳过
+
+        ReviewScheduler scheduler = newScheduler();
+        Integer count = scheduler.getDueReviewCountReadOnly(id);
+        List<String> words = scheduler.getDueReviewWords(id);
+
+        assertEquals(Integer.valueOf(2), count,
+                "apple（1h 档到期）+ melon（mastered 池到期）= 2。数量不对说明只读路径"
+                        + "没走共享判据，或哨兵/缺键分支被漏掉");
+        assertEquals(words.size(), count.intValue(),
+                "计数 (" + count + ") 与复习会话拿到的词数 (" + words.size()
+                        + ") 不一致 —— 到期判据被写成了两份");
+        assertEquals(new java.util.HashSet<>(List.of("apple", "melon")),
+                new java.util.HashSet<>(words),
+                "词集合不对：未到期 / 哨兵 / 缺键三条分支必须被同一套判据挡掉");
+    }
+
+    /**
+     * <b>不写缓存、不碰创建式访问器</b>。
+     *
+     * <p>两条都是「展示路径不该替别的模块干活」的具体形态：
+     * <ol>
+     *   <li>不写 {@code dueWordCache} —— 否则复习会话会拿到一份不是自己算的缓存，
+     *       30 秒内都不会重算；</li>
+     *   <li>不走 {@code getLastReviewTimes} / {@code getReviewCounts} —— 它们
+     *       {@code computeIfAbsent} 出来的空表既污染内存，又把「不在内存」判成「0 个」。</li>
+     * </ol>
+     */
+    @Test
+    @DisplayName("只读计数不写 dueWordCache、也不碰创建式访问器")
+    void readOnlyCountLeavesSessionCacheUntouched() {
+        UUID id = UUID.randomUUID();
+        lastReviewTimes.put("apple", now() - 2 * HOUR);
+        reviewCounts.put("apple", 0);
+        ReviewScheduler scheduler = newScheduler();
+
+        assertEquals(Integer.valueOf(1), scheduler.getDueReviewCountReadOnly(id));
+
+        // ① 绝不走创建式访问器（它们会给任意 UUID 建空表 —— 正是「假 0」的来源）。
+        verify(dataStore, never()).getLastReviewTimes(any());
+        verify(dataStore, never()).getReviewCounts(any());
+
+        // ② 绝不写 dueWordCache。把内存数据改成「不到期」再问复习会话：
+        //    若只读版写过缓存，getDueReviewWords 会命中那条旧条目并返回 ["apple"]。
+        lastReviewTimes.put("apple", now());
+        assertTrue(scheduler.getDueReviewWords(id).isEmpty(),
+                "只读计数把结果写进了 dueWordCache —— 展示路径替复习模块灌了缓存条目");
     }
 }

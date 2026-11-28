@@ -8,17 +8,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
 import org.bukkit.OfflinePlayer;
 import org.bukkit.Server;
+import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.scheduler.BukkitScheduler;
@@ -31,6 +36,8 @@ import com.letslearnenglish.minecraftplugin.LetsLearnEnglish;
 import com.letslearnenglish.minecraftplugin.config.ConfigManager;
 import com.letslearnenglish.minecraftplugin.core.achievement.Achievement;
 import com.letslearnenglish.minecraftplugin.core.achievement.AchievementManager;
+import com.letslearnenglish.minecraftplugin.core.word.ReviewScheduler;
+import com.letslearnenglish.minecraftplugin.core.word.WordManagerImpl;
 import com.letslearnenglish.minecraftplugin.data.DatabaseManager;
 import com.letslearnenglish.minecraftplugin.data.PlayerDataStore;
 import com.letslearnenglish.minecraftplugin.util.MessageUtil;
@@ -78,6 +85,12 @@ class PapiRawPlaceholderTest {
 
     /** 与 messages/zh.yml 的 {@code placeholder.private} 一致。 */
     private static final String PRIVATE = "已隐藏";
+
+    /**
+     * R-49：{@code %lle_review_due%} 的「未知」返回值。与生产常量同值，但<b>不从生产类
+     * 反射读</b>：这里要钉的是「未知显示成空串」这个行为，值本身就是断言的一部分。
+     */
+    private static final String REVIEW_DUE_UNKNOWN = "";
 
     private LetsLearnEnglish plugin;
     private PlayerDataStore store;
@@ -371,7 +384,8 @@ class PapiRawPlaceholderTest {
                 "决斗胜场是答题成绩的直接产物；产品内先例是他人主页在 hideResults 时"
                         + "整块战绩行不渲染（DuelStatsText）");
         assertEquals(PRIVATE, other("review_due"),
-                "待复习词数属学习档案（同 words 一族），非本人查看隐藏结果时必须同门");
+                "待复习词数属学习档案（同 words 一族）。R-49 之后它返回真实词数，"
+                        + "这道门因此从「预防」变成「当下生效」—— 漏了就是真实旁路");
 
         // 对照：带符号原名同样被挡 —— 证明两个格式走的是同一道门，不是各判一遍。
         assertEquals(PRIVATE, other("accuracy"), "对照：accuracy 本来就在集合里");
@@ -410,8 +424,9 @@ class PapiRawPlaceholderTest {
         assertTrue(gated.contains("duel_wins"),
                 "duel_wins 不在 RESULTS_GATED 里。当前集合：" + gated);
         assertTrue(gated.contains("review_due"),
-                "review_due 不在 RESULTS_GATED 里 —— 它今天恒返回空串，所以现在看不出问题；"
-                        + "但等它接上真实数据源时，这条漏登记就变成一个静默的旁路。当前集合：" + gated);
+                "review_due 不在 RESULTS_GATED 里 —— 它现在返回真实词数（R-49）后，"
+                        + "漏登记就是一条「他人能从计分板读到你看过多少词、进度到哪」的"
+                        + "隐私旁路。当前集合：" + gated);
 
         // 反向锚点：签到连击是「活跃度」不是「学习成绩」，必须仍然不在集合里。
         // 没有这条，上面几条可以靠「无脑把所有键都塞进去」满足 —— 而那会把
@@ -464,21 +479,173 @@ class PapiRawPlaceholderTest {
                         + "返空串会让「零胜玩家」在排行榜上一直缺行");
     }
 
-    @Test
-    @DisplayName("D4：review_due 是已知占位符但恒为空串（宁可不显示，也不主线程查库）")
-    void reviewDueIsKnownButAlwaysEmpty() {
-        String value = plain("review_due");
-        assertNotNull(value,
-                "review_due 必须被 isKnownParams 认领 —— 返回 null 表示「不归本扩展管」，"
-                        + "会把别的插件注册在同名 namespace 下的占位符静默吃掉");
-        assertEquals("", value,
-                "ReviewScheduler 没有「只读缓存、miss 不触发载入」的访问器，"
-                        + "唯一现成的 getDueReviewWords 会同步查 word_progress 并顺手写回"
-                        + "它自己的缓存。PAPI 跑在主线程，宁可空着也不能破「不碰 DB」");
+    /**
+     * R-49：{@code review_due} 是一个<b>真实取值</b>的占位符，走
+     * {@code ReviewScheduler.getDueReviewCountReadOnly}（纯内存），三态：
+     * 未知 → 空串、已确认 0 → {@code "0"}、已确认非 0 → 数字。
+     *
+     * <p><b>故意不 mock ReviewScheduler</b>：用<b>真实例</b> + mock 的
+     * {@code PlayerDataStore}（它的两张复习 map 是纯内存读）。若这里 mock 掉
+     * Scheduler，"只读计数被真的调用了"就退化成对桩的自我点头；而真实例能同时证明
+     * 「占位符 → Scheduler → PlayerDataStore 内存」这条链上确实零 DB 访问。
+     */
+    private ReviewScheduler reviewScheduler;
 
-        // 关键：它不该因为「返回空串」就偷偷排异步任务或读库 —— 那会把
-        // 「刻意不实现」变成「实现了一半」。
-        assertTrue(asyncTasks.isEmpty(), "review_due 不应排任何异步任务（它没有数据源）");
+    /** 与 {@code ReviewSchedulerBehaviorTest} 同一套出厂档位（1h / 6h / 24h / 72h / 168h，mastered 30d）。 */
+    private void installRealReviewScheduler() {
+        FileConfiguration reviewConfig = new YamlConfiguration();
+        reviewConfig.set("word-system.review.intervals",
+                new java.util.ArrayList<>(List.of(1, 6, 24, 72, 168)));
+        reviewConfig.set("word-system.review.mastered-review-interval-days", 30);
+        reviewConfig.set("word-system.review.enabled", true);
+        when(configManager.getMainConfig()).thenReturn(reviewConfig);
+
+        WordManagerImpl wordManager = mock(WordManagerImpl.class);
+        reviewScheduler = new ReviewScheduler(plugin, wordManager, store);
+        when(wordManager.getReviewScheduler()).thenReturn(reviewScheduler);
+        when(plugin.getWordManager()).thenReturn(wordManager);
+    }
+
+    /** 复刻生产 quit：{@code unloadPlayerData} 清掉两张 map → 非创建式快照返回 null。 */
+    private void reviewDataNotInMemory() {
+        when(store.getReviewProgressIfLoaded(any(UUID.class))).thenReturn(null);
+    }
+
+    private void reviewDataInMemory(Map<String, Long> times, Map<String, Integer> counts) {
+        when(store.getReviewProgressIfLoaded(any(UUID.class)))
+                .thenReturn(new PlayerDataStore.ReviewProgressSnapshot(times, counts));
+    }
+
+    private static long hoursAgo(double hours) {
+        return System.currentTimeMillis() - (long) (hours * 3_600_000L);
+    }
+
+    @Test
+    @DisplayName("D4：review_due 真实取值 —— 未知→空串、确认 0→\"0\"、确认非 0→精确个数")
+    void reviewDueResolvesFromInMemoryReviewData() {
+        installRealReviewScheduler();
+        Map<String, Long> times = new java.util.HashMap<>();
+        Map<String, Integer> counts = new java.util.HashMap<>();
+        reviewDataInMemory(times, counts);
+
+        // ① 未知：复习数据不在内存（已下线 / 从未载入）。这必须<b>先</b>测 ——
+        //    外层 30s 缓存一旦写入真值，后续断言就都在读缓存而不是在读实现。
+        reviewDataNotInMemory();
+        assertEquals(REVIEW_DUE_UNKNOWN, plain("review_due"),
+                "数据不在内存必须给空串：computeIfAbsent 式的实现在这里会给出一个假 0");
+
+        // ② 未知：本次会话读失败（内存是空壳）。与 ① 是两个独立失效来源。
+        reviewDataInMemory(times, counts);
+        times.put("apple", hoursAgo(2));
+        counts.put("apple", 0);
+        when(store.isStatsUnloaded(TARGET_ID)).thenReturn(true);
+        assertEquals(REVIEW_DUE_UNKNOWN, plain("review_due"),
+                "isStatsUnloaded=true 时必须给空串（同一判据见 DataExporter / LearnCommand）");
+
+        // ③ 已确认 0：数据在内存、没有到期词 → 必须显示 "0"（不是空串）。
+        when(store.isStatsUnloaded(TARGET_ID)).thenReturn(false);
+        times.put("apple", hoursAgo(0.5)); // 档位 0 = 1h，30 分钟前还没到期
+        assertEquals("0", plain("review_due"),
+                "已确认的 0 必须显示 0 —— 返空串会让零待复习玩家在排行榜上缺行");
+
+        // ④ 已确认非 0：精确个数。换夹具后必须清外层缓存，否则读到的是上一条的 "0"
+        //    （本仓反复踩过的「忘了清缓存 → 用例永远绿」）。
+        times.put("apple", hoursAgo(2));   // intervals[0] = 1h → 已到期
+        times.put("pear", hoursAgo(30));   // reviewCount=3 → next = intervals[3] = 72h → 未到期
+        counts.put("pear", 3);
+        times.put("plum", hoursAgo(200));  // 已过全部档位 → mastered 池（30d）→ 未到期
+        counts.put("plum", 5);
+        times.put("melon", 0L);            // 从未排程哨兵 → 永不到期
+        counts.put("melon", 0);
+        times.put("kiwi", hoursAgo(100));  // reviewCount 缺键 → 跳过
+        clearOuterCache();
+        assertEquals("1", plain("review_due"),
+                "只有 apple 到期。数字不对说明判据与复习会话不同源，或哨兵/缺键分支漏了");
+
+        // ⑤ 不漂移：PAPI 的数字必须等于复习会话实际会拿到的词数。
+        //    getDueReviewWords 走的是**创建式**访问器（getLastReviewTimes / getReviewCounts），
+        //    与只读路径不是同一个入口，所以这里必须单独桩它们 —— 否则对照读到的是 mock
+        //    默认的空表，「等于 0」会让本断言永远绿。
+        when(store.getLastReviewTimes(TARGET_ID)).thenReturn(times);
+        when(store.getReviewCounts(TARGET_ID)).thenReturn(counts);
+        assertEquals(reviewScheduler.getDueReviewWords(TARGET_ID).size(),
+                Integer.parseInt(plain("review_due")),
+                "占位符数字与复习会话词表不一致 —— 到期判据被写成了两份");
+    }
+
+    @Test
+    @DisplayName("D4b：review_due 的 PAPI 路径零 DB 访问、不写复习缓存")
+    void reviewDueTouchesNoDatabase() {
+        installRealReviewScheduler();
+        Map<String, Long> times = new java.util.HashMap<>();
+        Map<String, Integer> counts = new java.util.HashMap<>();
+        times.put("apple", hoursAgo(2));
+        counts.put("apple", 0);
+        reviewDataInMemory(times, counts);
+        when(store.isStatsUnloaded(TARGET_ID)).thenReturn(false);
+
+        assertEquals("1", plain("review_due"));
+
+        // 「不碰 DB」的可执行形态：主线程路径上一次读取都不该经由 PlayerDataStore
+        // 的加载入口（getPlayerStats miss 会同步 loadPlayerData，两条 SELECT + 抢
+        // connectionLock，正是本类要避免的形状）。
+        verify(store, never()).getPlayerStats(any(UUID.class));
+        // 也不该走创建式复习访问器（computIfAbsent 会建空表，把「不在内存」判成 0）。
+        verify(store, never()).getLastReviewTimes(any(UUID.class));
+        verify(store, never()).getReviewCounts(any(UUID.class));
+        assertTrue(asyncTasks.isEmpty(), "review_due 不需要任何异步任务（它没有数据源要读）");
+
+        // 不写 dueWordCache：把内存改成「不到期」后，复习会话必须自己重算（= 拿到空表）。
+        // 若只读路径写过缓存，这里会命中旧条目并仍返回 apple。
+        times.put("apple", System.currentTimeMillis());
+        clearOuterCache();
+        assertTrue(reviewScheduler.getDueReviewWords(TARGET_ID).isEmpty(),
+                "PAPI 路径把结果写进了 dueWordCache —— 展示路径替复习模块灌了条目");
+    }
+
+    @Test
+    @DisplayName("D4c：DI 半初始化（WordManager / ReviewScheduler 为 null）→ 空串，不 NPE")
+    void reviewDueToleratesPartiallyWiredPlugin() {
+        // 生产窗口：/lea reload 拆解中，wordManager 已置空而 PAPI 仍被计分板刷新。
+        when(plugin.getWordManager()).thenReturn(null);
+        assertEquals(REVIEW_DUE_UNKNOWN, plain("review_due"),
+                "wordManager 为 null 时必须空串 —— 抛 NPE 会穿透 PAPI 调用方（本类明确禁止）");
+
+        WordManagerImpl halfWired = mock(WordManagerImpl.class);
+        when(plugin.getWordManager()).thenReturn(halfWired);
+        when(halfWired.getReviewScheduler()).thenReturn(null);
+        clearOuterCache();
+        assertEquals(REVIEW_DUE_UNKNOWN, plain("review_due"),
+                "getReviewScheduler() 为 null 时同理");
+    }
+
+    @Test
+    @DisplayName("D4d：shouldCacheOuter 对 review_due 是「空串不缓存、非空缓存」")
+    void reviewDueIsCachedOnlyWhenConfirmed() {
+        installRealReviewScheduler();
+        Map<String, Long> times = new java.util.HashMap<>();
+        Map<String, Integer> counts = new java.util.HashMap<>();
+        counts.put("apple", 0);
+
+        // 未知（不在内存）→ 空串 → 不缓存。判据：把数据放回内存后，**不清外层缓存**
+        // 也必须立刻读到真值；若未知的空串被冻了 30 秒，这里仍然是空串。
+        reviewDataNotInMemory();
+        assertEquals(REVIEW_DUE_UNKNOWN, plain("review_due"));
+        times.put("apple", hoursAgo(2));
+        reviewDataInMemory(times, counts);
+        when(store.isStatsUnloaded(TARGET_ID)).thenReturn(false);
+        assertEquals("1", plain("review_due"),
+                "未知的空串被写进了外层 30s 缓存 —— 玩家进服预热完成后还要空半分钟");
+
+        // 非空 → 缓存。判据：把数据改成「不到期」后**不清缓存**，读到的仍应是旧值 "1"；
+        // 这一半证明非空结论确实进了缓存（否则每次都重算，也就没必要缓存了）。
+        times.put("apple", System.currentTimeMillis());
+        assertEquals("1", plain("review_due"),
+                "已确认的数字没有进外层缓存 —— 每次刷新都会重走 resolveRequest");
+
+        // 反向锚点：清掉缓存后必须看到新真值，证明上面那条读的确实是缓存而不是巧合。
+        clearOuterCache();
+        assertEquals("0", plain("review_due"));
     }
 
     @Test
@@ -486,6 +653,10 @@ class PapiRawPlaceholderTest {
     void newKeysAreNotTreatedAsUnknown() {
         // 未知键的契约是 null（让别的 expansion 试）。这里逐个确认四个新键都已被认领，
         // 且与「真的未知」形成对照 —— 没有对照的话，「全是 null」也能让本用例变绿。
+        //
+        // review_due 断言「非 null」而不关心取值：它的取值口径由 D4 族覆盖，本用例只管
+        // 「归不归本扩展管」。这个断言在它接上真实数据源前后都成立（原实现是为了这个
+        // 不变量才把它写在这里，不是为了钉住"恒为空串"）。
         assertNotNull(plain("accuracy_raw"));
         assertNotNull(plain("achievements_raw"));
         assertNotNull(plain("duel_wins"));

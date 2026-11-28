@@ -135,6 +135,93 @@ public class ReviewScheduler {
 
         Map<String, Long> lastReviewTimes = playerDataStore.getLastReviewTimes(playerId);
         Map<String, Integer> reviewCounts = playerDataStore.getReviewCounts(playerId);
+        List<String> dueWords = computeDueWords(lastReviewTimes, reviewCounts, now);
+
+        dueWordCache.put(playerId, new CacheEntry(dueWords, now));
+        return dueWords;
+    }
+
+    /**
+     * PAPI 展示路径的<b>只读</b>待复习词数 —— 不碰 DB、不写 {@link #dueWordCache}。
+     *
+     * <p><b>为什么需要它（而不是直接用 {@link #getDueReviewWords}）</b>：后者在 cache miss
+     * 时会调 {@code PlayerDataStore.getLastReviewTimes} / {@code getReviewCounts}，而那两个
+     * 方法用的是 {@code computeIfAbsent} —— 对<b>任何</b> UUID 都会建出一张空 map。已下线
+     * 玩家（{@code unloadPlayerData} 清掉了两张 map）因此会被算成「0 个待复习」：一个
+     * 看起来完全可信的<b>假数</b>。所以本方法走非创建式快照
+     * {@code getReviewProgressIfLoaded}，miss 直接回答「不知道」。另外它不写
+     * {@link #dueWordCache} —— 展示路径不该顺手替别的模块灌条目（那会让复习会话拿到
+     * 一份不是自己算的缓存）。
+     *
+     * <p><b>纯内存</b>：整条链路只读两个 {@code ConcurrentHashMap} 的现值，零 SELECT、
+     * 不抢 {@code connectionLock}，可以安全地在计分板刷新的主线程上调用。
+     *
+     * <p><b>新鲜度（这是它的真实边界，别按别的数字规划）</b>：
+     * <ul>
+     *   <li>本方法<b>没有</b>自己的 TTL 缓存，读的是内存现值 —— 不存在「过了 N 秒就变空」
+     *       的窗口，只在「该玩家从未被算过 / 数据不在内存」时才未知。</li>
+     *   <li><b>本方法也不施加任何陈旧窗口，但调用方可能施加</b>：{@code %lle_review_due%}
+     *       的解析结果会被 {@code LLEPapiExpansion} 的外层缓存按「非空即缓存 30 秒」冻结
+     *       （见 {@code shouldCacheOuter}）。所以玩家眼里这个数字<b>最坏陈旧 30 秒</b>——
+     *       那是外层缓存的语义，不是本方法的。要判断「这个数会滞后多久」必须把两层一起看，
+     *       只看这一层会得出「即时准确」的错误结论。</li>
+     *   <li>单服语义下<b>数据源本身</b>是即时准确的：本进程的 {@link #recordReview} /
+     *       {@link #seedReview} / {@link #resetReview} 改的就是这两张 map，写完整好即可见
+     *       （再叠加上面那 30 秒展示窗口）。</li>
+     *   <li><b>多子服共享同一个 MySQL 时没有「上限」可言</b>：另一台服的写入不会回流到
+     *       本服内存，而且 {@code loadPlayerData} 用的是 {@code fillMissing}（只补缺失词、
+     *       <b>不覆盖</b>已有词），所以连一次重载都不会刷新已缓存的旧时间戳。收敛点是
+     *       该玩家<b>重进服</b>（quit 的 {@code unloadPlayerData} 清空两张 map，join 再从
+     *       库里重建）。期间数字可能偏大（别的服刚复习过的词在本服仍算到期）也可能偏小
+     *       （别的服新学的词本服还不知道），方向不定。</li>
+     * </ul>
+     *
+     * <p>之所以承接「无上限」而不是加一个 30s 缓存把数字做"新"：加 TTL 只会让数字在
+     * 过期瞬间变空（空串 = 未知），既不修跨服漂移，又把「其实知道」降级成「不知道」。
+     * 真要修跨服语义得在库上做版本号/时间戳同步，属另一个量级的改造。
+     *
+     * @param playerId 目标玩家；{@code null} 返回 {@code null}（未知）
+     * @return 待复习词数（{@code 0} 是<b>已确认</b>的结论，可以返回）；{@code null} = 未知
+     *         （数据不在内存 / 本次会话读失败），调用方应据此显示空串而不是 0
+     */
+    public Integer getDueReviewCountReadOnly(UUID playerId) {
+        if (playerId == null) {
+            return null;
+        }
+        // 读失败后的内存是「空壳」而非「真的是 0」—— 与展示层的既有口径同源
+        // （PlayerDataStore.isStatsUnloaded，DataExporter / LearnCommand 走同一个判据）。
+        if (playerDataStore.isStatsUnloaded(playerId)) {
+            return null;
+        }
+        PlayerDataStore.ReviewProgressSnapshot snapshot =
+                playerDataStore.getReviewProgressIfLoaded(playerId);
+        if (snapshot == null) {
+            return null; // 不在内存 = 未知，绝不是「0 个」
+        }
+        return computeDueWords(snapshot.lastReviewTimes(), snapshot.reviewCounts(),
+                System.currentTimeMillis()).size();
+    }
+
+    /**
+     * 到期判据的<b>唯一实现</b> —— {@link #getDueReviewWords} 与
+     * {@link #getDueReviewCountReadOnly} 都只调这一个方法。
+     *
+     * <p><b>为什么必须只此一份</b>：本项目的「复习会话拿到的词列表」与「PAPI 数到的个数」
+     * 是同一份事实的两个出口。如果各写一个循环，任何一次「顺手调整间隔算法」都会只改到一处，
+     * 于是计分板说有 7 个待复习、点进去复习会话却只给 5 个 —— 这类漂移在测试里通常不可见
+     * （两边各自都自洽），只在玩家眼里表现为「数字对不上」。
+     *
+     * <p>入参只有内存 map + now，不含任何 IO/缓存副作用，纯函数。（两张 map 允许来自不同
+     * 快照时刻：生产上它们是同一 playerId 的两张独立缓存，判定对单侧的并发改动是弱一致的，
+     * 与抽出前逐字相同。）
+     *
+     * @param lastReviewTimes 词 → 上次复习时间戳（{@code <= 0} = 从未排程哨兵）
+     * @param reviewCounts    词 → 已完成复习次数；缺键的词跳过
+     * @param now             当前时刻（毫秒），由调用方取一次，供本方法内所有比较共用
+     * @return 已到期的词（新列表，调用方可自由持有/缓存）
+     */
+    private List<String> computeDueWords(Map<String, Long> lastReviewTimes,
+                                         Map<String, Integer> reviewCounts, long now) {
         List<String> dueWords = new ArrayList<>();
 
         for (Map.Entry<String, Long> entry : lastReviewTimes.entrySet()) {
@@ -165,7 +252,6 @@ public class ReviewScheduler {
             }
         }
 
-        dueWordCache.put(playerId, new CacheEntry(dueWords, now));
         return dueWords;
     }
 

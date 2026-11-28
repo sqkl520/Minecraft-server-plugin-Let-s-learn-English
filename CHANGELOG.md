@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`%lle_review_due%` 从恒为空串变成真实数字，并修掉它此前的一整段错误说明** 上一版因为这个占位符恒返回空串，理由是「唯一现成的读取入口会同步查 `word_progress`」，于是它的正确做法被记成「等一个只读访问器」。**那条理由的三处陈述都不成立**：`PlayerDataStore.getLastReviewTimes` / `getReviewCounts` 是对 `ConcurrentHashMap` 的 `computeIfAbsent`，整条读路径一行 SQL 都没有；`ReviewScheduler.getDueReviewWords` 只写它自己的 `dueWordCache`，不碰任何别的模块。第三条「数据未载入会算成 0」方向对、条件错——空表的真正来源是 `computeIfAbsent` 会给**任意** UUID 建一张空 map，所以真正会读到假 0 的是**已下线玩家**（`unloadPlayerData` 在 quit 时把两张 map 清掉了），不是「尚未载入」。正确做法因此不是「等一个只读缓存访问器」，而是**一个非创建式的快照访问器**：新增 `PlayerDataStore.getReviewProgressIfLoaded` 用 `get(...)` 取两张 map，任一不在内存就整体返回 `null`，绝不为它建条目。`ReviewScheduler` 新增 `getDueReviewCountReadOnly` 走它，并**不写 `dueWordCache`**——展示路径不该顺手替复习模块灌条目。同时把到期判据抽成 `computeDueWords` 单一实现，`getDueReviewWords`（复习会话拿到的词表）与 `getDueReviewCountReadOnly`（计分板上的数字）共用同一段代码；两者各写一个循环的话，任何一次间隔算法调整都会只改到一处，表现为「计分板说 7 个待复习、点进去只给 5 个」，而两边各自都自洽、测试看不出。三态口径：未知（UUID 缺失 / `isStatsUnloaded` / 数据不在内存）→ 空串，已确认的 0 → `"0"`。`shouldCacheOuter` 相应从「一律不缓存」改成与 `rank` / `duel_wins` 同款的「空串不缓存、非空缓存」。**已知边界**：多子服共享同一 MySQL 时这个数字没有可靠上限——另一台服的写入不回流本服内存，且 `loadPlayerData` 的 `fillMissing` 只补缺失词、不覆盖已有词，连重载都不会刷新旧时间戳，收敛点是该玩家重进服；方向不定（可能偏大也可能偏小）。单服语义下它是即时准确的。
+
+- **`ReviewProgressSnapshotContractTest`：补上一条被 mock 挡住的、从来没被执行过的不变量** PAPI 侧的测试把 `PlayerDataStore` 整个 mock 掉、直接桩 `getReviewProgressIfLoaded` 的返回值，于是「本方法用的是 `get()` 还是 `computeIfAbsent`」这件事**从未被任何测试执行过**。变异验证当场证实：把 `get()` 改回 `computeIfAbsent`（正是让已下线玩家显示假「0 个待复习」的那个改动），整套 2076 个测试**仍然全绿**。新测试用**真实 `PlayerDataStore` 实例**（`databaseManager` 传 null——本方法契约是纯内存读，一旦开始碰库会立刻炸出来）跑真实实现，断言 miss 之后两张私有 map **必须仍然为空**，并覆盖半加载返回未知、只读视图、空表=已确认零 这三个边界。补上之后同一变异立刻变红。教训：**mock 掉被测方法本身，等于把一个实现细节变成不可证伪的假设**——那个桩断言的是「我返回了 null」，而不是「它在 miss 时不建条目」。
+
 ## [1.0.7-r3] — 2026-11-29
 
 > 词库补齐到 1357 词（按 NGSL 词频重排，覆盖了 330 个原本缺席的高频词），

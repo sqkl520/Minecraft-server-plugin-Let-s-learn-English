@@ -1812,6 +1812,75 @@ public class PlayerDataStore {
     }
 
     /**
+     * 复习排程的<b>非创建式</b>只读快照：两张复习 map 一起取，任一不在内存就整体算「未知」。
+     *
+     * <p><b>与 {@link #getLastReviewTimes} / {@link #getReviewCounts} 的唯一差别是
+     * miss 语义：本方法绝不建条目</b>。那两个方法用 {@code computeIfAbsent}，于是
+     * 「从未载入」与「刚刚 quit 被 {@link #unloadPlayerData} 清掉」的玩家都会得到一张
+     * 刚建出来的空表 —— 调用方遍历它只会得到「0 个词」，一个<b>看起来完全可信的假数</b>。
+     * 展示路径（{@code %lle_review_due%}）宁可空着也不能发这种数，故必须能区分
+     * 「确实是 0」与「根本不知道」。
+     *
+     * <p><b>两张 map 必须一起给</b>：到期判定要同时读 {@code lastReviewTime} 与
+     * {@code reviewCount}，只给其中一张会让调用方不得不回去调上面两个创建式方法补另一张 ——
+     * 那等于把两次 {@code computeIfAbsent} 又请回来了。故这里要么两张都给，要么都不给。
+     *
+     * <p><b>谁负责判「读失败」</b>：{@link #isStatsUnloaded} 由<b>调用方</b>判，本方法只回答
+     * 「数据在不在内存」。理由：两个判据的失效来源不同（一个是没有数据，一个是数据不可信），
+     * 而调用方还要把 isStatsUnloaded 用于别的占位符族；把两者混进本方法的返回值，
+     * 会让「不在内存」与「在内存但不可信」在调用方那里被压成同一种状态，将来想区分时
+     * 无处可退。{@code null} 返回值的含义<b>只有</b>「不在内存」。
+     *
+     * <p><b>不可写</b>：两张 map 都是既有缓存内部实例的 {@code unmodifiableMap} 视图，
+     * 与 {@link #getLastReviewTimes} 同口径 —— 本方法<b>不</b>为它们复制/创建任何 map
+     * （无拷贝、无分配，PAPI 高频路径可直接调用）。写路径只允许走
+     * {@link #recordReview} / {@link #seedReview} / {@link #resetReview}（它们会标脏）。
+     *
+     * <p><b>已知的不可分辨边界</b>：「内存里有一张<b>空</b>表」与「这个玩家确实一个复习词
+     * 都没有」在本类内存里<b>同构</b>，本方法无法区分 —— 空表既可能来自
+     * {@link #loadPlayerData} 读到零行，也可能来自任何一次
+     * {@link #getLastReviewTimes} / {@link #getReviewCounts} 的 {@code computeIfAbsent}
+     * （例如每 5 分钟的复习提醒任务会为在线玩家调 {@code getDueReviewWords}）。
+     * 这一半只能由调用方用 {@link #isStatsUnloaded} 兜住「读失败」那一面；剩下的
+     * 「join 预热未完成」窗口是毫秒级的，且此时库里的进度本来也还是空的。
+     *
+     * @param playerId 玩家 UUID；{@code null} 返回 {@code null}（不抛）
+     * @return 两张 map 的只读快照；{@code null} = 该玩家的复习数据不在内存
+     *         （从未载入 / 已下线 / 读失败后从未补过 —— 一律「未知」，调用方不得当成 0）
+     */
+    public ReviewProgressSnapshot getReviewProgressIfLoaded(UUID playerId) {
+        if (playerId == null) {
+            return null;
+        }
+        // 无 computeIfAbsent：miss 必须返回 null 而不是建一张空表（见 javadoc）。
+        Map<String, Long> lastReviewTimes = lastReviewTimeCache.get(playerId);
+        if (lastReviewTimes == null) {
+            return null;
+        }
+        Map<String, Integer> reviewCounts = reviewCountCache.get(playerId);
+        if (reviewCounts == null) {
+            // 半加载状态（两段 fill 不是原子的）：任一缺失都算未知，不用另一张的空表凑数。
+            return null;
+        }
+        return new ReviewProgressSnapshot(Collections.unmodifiableMap(lastReviewTimes),
+                Collections.unmodifiableMap(reviewCounts));
+    }
+
+    /**
+     * {@link #getReviewProgressIfLoaded(UUID)} 的返回值：复习排程要用的两张只读 map。
+     *
+     * <p>只做承载，不含任何到期判定 —— 判据的唯一实现在
+     * {@code ReviewScheduler}，本类不理解艾宾浩斯间隔（否则「复习会话拿到的词」与
+     * 「占位符数到的个数」会各有各的算法并慢慢漂移）。
+     *
+     * @param lastReviewTimes 词（小写）→ 上次复习时间戳；{@code <= 0} 是「从未排程」哨兵
+     * @param reviewCounts    词（小写）→ 已完成的复习次数
+     */
+    public record ReviewProgressSnapshot(Map<String, Long> lastReviewTimes,
+                                        Map<String, Integer> reviewCounts) {
+    }
+
+    /**
      * Record a completed review for a word.
      */
     public void recordReview(UUID playerId, String word) {
