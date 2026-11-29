@@ -135,6 +135,111 @@ public class ReviewScheduler {
 
         Map<String, Long> lastReviewTimes = playerDataStore.getLastReviewTimes(playerId);
         Map<String, Integer> reviewCounts = playerDataStore.getReviewCounts(playerId);
+        List<String> dueWords = computeDueWords(lastReviewTimes, reviewCounts, now);
+
+        dueWordCache.put(playerId, new CacheEntry(dueWords, now));
+        return dueWords;
+    }
+
+    /**
+     * PAPI 展示路径的<b>只读</b>待复习词数 —— 本方法自身不碰 DB、不写 {@link #dueWordCache}。
+     *
+     * <p><b>为什么需要它（而不是直接用 {@link #getDueReviewWords}）</b>：后者在 cache miss
+     * 时会调 {@code PlayerDataStore.getLastReviewTimes} / {@code getReviewCounts}，而那两个
+     * 方法用的是 {@code computeIfAbsent} —— 对<b>任何</b> UUID 都会建出一张空 map。已下线
+     * 玩家（{@code unloadPlayerData} 清掉了两张 map）因此会被算成「0 个待复习」：一个
+     * 看起来完全可信的<b>假数</b>。所以本方法走非创建式快照
+     * {@code getReviewProgressIfLoaded}，miss 直接回答「不知道」。另外它不写
+     * {@link #dueWordCache} —— 展示路径不该顺手替别的模块灌条目（那会让复习会话拿到
+     * 一份不是自己算的缓存）。
+     *
+     * <p><b>纯内存 —— 但这只覆盖本方法，不覆盖占位符整体</b>：本方法内部整条链路只读
+     * {@code PlayerDataStore} 里两张 {@code ConcurrentHashMap} 的现值，零 SELECT、不抢
+     * {@code connectionLock}。然而调用方（{@code LLEPapiExpansion}）在走到本方法<b>之前</b>
+     * 已经先做了一次隐私门读取（{@code loadProfileSettingsForDisplay}），那一步在隐私缓存
+     * miss 时是同步 SELECT。所以「{@code %lle_review_due%} 是零 SELECT 的」这句话对
+     * <b>本方法</b>成立、对<b>占位符整体</b>不成立 —— 写文档时必须把这一层说清楚，
+     * 否则下一个人会按「反正它不碰库」去删外层缓存，主线程上就多出一条 SELECT。
+     *
+     * <p><b>新鲜度（这是它的真实边界，别按别的数字规划）</b>：
+     * <ul>
+     *   <li>本方法<b>没有</b>自己的 TTL 缓存，读的是内存现值 —— 本层不施加任何陈旧窗口。</li>
+     *   <li><b>但外层施加了</b>：{@code %lle_review_due%} 的解析结果会被
+     *       {@code LLEPapiExpansion} 的外层缓存按「非空即缓存 30 秒」冻结
+     *       （见其 {@code shouldCacheOuter}）。所以玩家眼里这个数字<b>最坏陈旧 30 秒</b>——
+     *       那是外层缓存的语义，不是本方法的。要判断「这个数会滞后多久」必须把两层一起看，
+     *       只看这一层会得出「即时准确」的错误结论。</li>
+     *   <li>单服语义下<b>数据源本身</b>是即时准确的：本进程的 {@link #recordReview} /
+     *       {@link #seedReview} / {@link #resetReview} 改的就是这两张 map，写完整好即可见
+     *       （再叠加上面那 30 秒展示窗口）。</li>
+     *   <li><b>多子服共享同一个 MySQL 时这个数字没有收敛点</b>：另一台服的写入不会回流到
+     *       本服内存。{@code fillMissing} 的「只补缺失、不覆盖」只在 map 里已有该词时才成立，
+     *       所以它挡不住旧时间戳留在内存里 —— 但 {@code /lea reload} 会先
+     *       {@code clearCache()} 清空整张 map 再从库重建，因此<b>重载确实会</b>让它收敛到
+     *       库里的值。问题在<b>重进服</b>：quit 的全量落盘会把本服内存里的旧值 UPSERT 回库
+     *       （{@code word_progress} 的 {@code last_review_time} 在写入列里），于是本服把
+     *       其他子服刚写进去的值覆盖掉，rejoin 读回的是自己的旧值。所以重进服是<b>发散点而
+     *       不是收敛点</b>，多子服下唯一可靠的收敛方式是重载。期间数字可能偏大（别的服刚
+     *       复习过的词在本服仍算到期）也可能偏小（别的服新学的词本服还不知道），方向不定。
+     *       这是本占位符的已知限制，不要在单服语义下调过的口径上按多子服规划。</li>
+     * </ul>
+     *
+     * <p><b>为什么本层不加 30s TTL（R-49 修正了这里的旧推理）</b>：旧注释说「加 TTL 会让
+     * 数字在过期瞬间变空（空串 = 未知）」，<b>那条推理不成立</b> ——
+     * {@code LLEPapiExpansion.resolveCache} 的条目过期后会重新跑 {@code resolveRequest}，
+     * 拿到的仍是内存现值，而不是空串。本层不加 TTL 的真实理由是别的两条：
+     * ① 本方法的成本就是一次内存遍历（远低于 rank 那种 O(玩家数) 查询），没有摊销收益；
+     * ② 再加一层 TTL 只会凭空引入第二个陈旧窗口，而外层已经有一个了 —— 两层各自的
+     * 过期时刻不一致时，读者根本无法判断「这个数到底滞后多久」。真要修跨服漂移得在库上
+     * 做版本号/时间戳同步，属另一个量级的改造，不是加缓存能解决的。
+     *
+     * <p><b>三层「未知」判据</b>（缺一不可，见 {@code PlayerDataStore} 的说明）：
+     * ① {@code null} UUID；② {@code isStatsUnloaded}（本次会话读失败，缓存是空壳）；
+     * ③ 快照为 {@code null}（从未载入 / 已下线 / reload 清空后未重载 —— 由
+     * {@code PlayerDataStore.reviewProgressReadComplete} 判定，不只看 map 在不在）。
+     *
+     * @param playerId 目标玩家；{@code null} 返回 {@code null}（未知）
+     * @return 待复习词数（{@code 0} 是<b>已确认</b>的结论，可以返回）；{@code null} = 未知
+     *         （数据不可信 / 本次会话读失败），调用方应据此显示空串而不是 0
+     */
+    public Integer getDueReviewCountReadOnly(UUID playerId) {
+        if (playerId == null) {
+            return null;
+        }
+        // 读失败后的内存是「空壳」而非「真的是 0」—— 与展示层的既有口径同源
+        // （PlayerDataStore.isStatsUnloaded，DataExporter / LearnCommand 走同一个判据）。
+        if (playerDataStore.isStatsUnloaded(playerId)) {
+            return null;
+        }
+        PlayerDataStore.ReviewProgressSnapshot snapshot =
+                playerDataStore.getReviewProgressIfLoaded(playerId);
+        if (snapshot == null) {
+            return null; // 不在内存 / 未完整读过 = 未知，绝不是「0 个」
+        }
+        return computeDueWords(snapshot.lastReviewTimes(), snapshot.reviewCounts(),
+                System.currentTimeMillis()).size();
+    }
+
+    /**
+     * 到期判据的<b>唯一实现</b> —— {@link #getDueReviewWords} 与
+     * {@link #getDueReviewCountReadOnly} 都只调这一个方法。
+     *
+     * <p><b>为什么必须只此一份</b>：本项目的「复习会话拿到的词列表」与「PAPI 数到的个数」
+     * 是同一份事实的两个出口。如果各写一个循环，任何一次「顺手调整间隔算法」都会只改到一处，
+     * 于是计分板说有 7 个待复习、点进去复习会话却只给 5 个 —— 这类漂移在测试里通常不可见
+     * （两边各自都自洽），只在玩家眼里表现为「数字对不上」。
+     *
+     * <p>入参只有内存 map + now，不含任何 IO/缓存副作用，纯函数。（两张 map 允许来自不同
+     * 快照时刻：生产上它们是同一 playerId 的两张独立缓存，判定对单侧的并发改动是弱一致的，
+     * 与抽出前逐字相同。）
+     *
+     * @param lastReviewTimes 词 → 上次复习时间戳（{@code <= 0} = 从未排程哨兵）
+     * @param reviewCounts    词 → 已完成复习次数；缺键的词跳过
+     * @param now             当前时刻（毫秒），由调用方取一次，供本方法内所有比较共用
+     * @return 已到期的词（新列表，调用方可自由持有/缓存）
+     */
+    private List<String> computeDueWords(Map<String, Long> lastReviewTimes,
+                                         Map<String, Integer> reviewCounts, long now) {
         List<String> dueWords = new ArrayList<>();
 
         for (Map.Entry<String, Long> entry : lastReviewTimes.entrySet()) {
@@ -151,13 +256,33 @@ public class ReviewScheduler {
                 continue;
             }
 
+            // R-49：档位下标必须<b>双侧</b>钳制，只判上界不够。
+            //
+            // 负数的来源不是应用层（{@code resetReview} 是 {@code put(0)} 而不是减一，
+            // {@code recordReview} 是 {@code merge(+1)}，两者都不可能落到负数），
+            // 只可能是 DB 被手工改坏 / 迁移残留 / 别的进程写了非法值。但后果不是「这个
+            // 词算错」这么轻：本方法是<b>两个出口共用的唯一判据</b>（复习会话的
+            // getDueReviewWords 与计分板的 getDueReviewCountReadOnly），一旦下标越界：
+            //   · getDueReviewCountReadOnly 抛 → LLEPapiExpansion 的
+            //     catch (RuntimeException) 接住 → 每 30 秒刷一条与真实原因无关的 WARNING；
+            //   · getDueReviewWords 抛 → checkAndNotifyReviews 带着异常退出 →
+            //     <b>Bukkit 的 repeating task 一旦抛出就被取消</b> → 复习提醒永久停摆，
+            //     日志里只有一条堆栈，没有人会把它和「某行 review_count 是负数」联系起来。
+            //
+            // 0 是<b>合法</b>值（{@code intervals[0]} = 1h），不能拦。负数按<b>档位 0</b>
+            // （最短间隔）处理，理由是这是唯一「自愈」的方向：该词会很快再次到期、被玩家
+            // 复习一次，{@code recordReview} 的 {@code merge(wordLower, 1)} 把它从 -1
+            // 抬到 0，脏数据当轮就消失。其他两种钳法都更差 —— 按 mastered 池（30 天）
+            // 会让坏数据静默压制提醒一个月，与「宁可多提醒一次，不可少提醒一次」的
+            // 本类既有取舍相反；直接跳过则让该词永久不再被提醒（等价于静默丢弃）。
+            int intervalIndex = Math.max(reviewCount, 0);
             long nextReviewTime;
-            if (reviewCount >= reviewIntervalsSize) {
+            if (intervalIndex >= reviewIntervalsSize) {
                 // Word has completed all Ebbinghaus intervals — enter low-frequency
                 // MASTERED review pool with a configurable long-interval cycle
                 nextReviewTime = lastReview + masteredReviewIntervalMs;
             } else {
-                nextReviewTime = lastReview + reviewIntervalsMs[reviewCount];
+                nextReviewTime = lastReview + reviewIntervalsMs[intervalIndex];
             }
 
             if (now >= nextReviewTime) {
@@ -165,7 +290,6 @@ public class ReviewScheduler {
             }
         }
 
-        dueWordCache.put(playerId, new CacheEntry(dueWords, now));
         return dueWords;
     }
 
@@ -186,7 +310,7 @@ public class ReviewScheduler {
      * 算出 nextReview = now + intervals[0]，未到期前不会立即 due。
      */
     public void seedReview(UUID playerId, String word) {
-        // slice-10-dc-01：读侧把 lastReview <= 0 当「从未排程」（本类 :115），但
+        // slice-10-dc-01：读侧把 lastReview <= 0 当「从未排程」（本类 :255），但
         // PlayerDataStore.seedReview 的 guard 是 containsKey —— DB 里未作答词的空行
         // last_review_time 恰为 0，键存在即空转，词被永久锁在复习池外。写侧补同一口径：
         // 0 值按未排程处理，走 resetReview（无条件写 now/0），已有真实种子仍是幂等覆盖。

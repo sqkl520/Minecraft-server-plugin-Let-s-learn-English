@@ -700,7 +700,8 @@ class LLEPapiExpansionTest {
         profileSettings.setShowInSquare(false);
 
         for (String params : List.of("score", "words", "accuracy", "sessions",
-                "correct", "incorrect", "achievements", "achievement_first_word")) {
+                "correct", "incorrect", "achievements", "achievement_first_word",
+                "review_due")) {
             assertEquals(PRIVATE, plain(params),
                     "%lle_" + params + "% 在非本人查看隐身玩家时必须返回隐私文案");
         }
