@@ -172,12 +172,16 @@ public class ReviewScheduler {
      *   <li>单服语义下<b>数据源本身</b>是即时准确的：本进程的 {@link #recordReview} /
      *       {@link #seedReview} / {@link #resetReview} 改的就是这两张 map，写完整好即可见
      *       （再叠加上面那 30 秒展示窗口）。</li>
-     *   <li><b>多子服共享同一个 MySQL 时没有「上限」可言</b>：另一台服的写入不会回流到
-     *       本服内存，而且 {@code loadPlayerData} 用的是 {@code fillMissing}（只补缺失词、
-     *       <b>不覆盖</b>已有词），所以连一次重载都不会刷新已缓存的旧时间戳。收敛点是
-     *       该玩家<b>重进服</b>（quit 的 {@code unloadPlayerData} 清空两张 map，join 再从
-     *       库里重建）。期间数字可能偏大（别的服刚复习过的词在本服仍算到期）也可能偏小
-     *       （别的服新学的词本服还不知道），方向不定。</li>
+     *   <li><b>多子服共享同一个 MySQL 时这个数字没有收敛点</b>：另一台服的写入不会回流到
+     *       本服内存。{@code fillMissing} 的「只补缺失、不覆盖」只在 map 里已有该词时才成立，
+     *       所以它挡不住旧时间戳留在内存里 —— 但 {@code /lea reload} 会先
+     *       {@code clearCache()} 清空整张 map 再从库重建，因此<b>重载确实会</b>让它收敛到
+     *       库里的值。问题在<b>重进服</b>：quit 的全量落盘会把本服内存里的旧值 UPSERT 回库
+     *       （{@code word_progress} 的 {@code last_review_time} 在写入列里），于是本服把
+     *       其他子服刚写进去的值覆盖掉，rejoin 读回的是自己的旧值。所以重进服是<b>发散点而
+     *       不是收敛点</b>，多子服下唯一可靠的收敛方式是重载。期间数字可能偏大（别的服刚
+     *       复习过的词在本服仍算到期）也可能偏小（别的服新学的词本服还不知道），方向不定。
+     *       这是本占位符的已知限制，不要在单服语义下调过的口径上按多子服规划。</li>
      * </ul>
      *
      * <p><b>为什么本层不加 30s TTL（R-49 修正了这里的旧推理）</b>：旧注释说「加 TTL 会让
@@ -306,7 +310,7 @@ public class ReviewScheduler {
      * 算出 nextReview = now + intervals[0]，未到期前不会立即 due。
      */
     public void seedReview(UUID playerId, String word) {
-        // slice-10-dc-01：读侧把 lastReview <= 0 当「从未排程」（本类 :115），但
+        // slice-10-dc-01：读侧把 lastReview <= 0 当「从未排程」（本类 :255），但
         // PlayerDataStore.seedReview 的 guard 是 containsKey —— DB 里未作答词的空行
         // last_review_time 恰为 0，键存在即空转，词被永久锁在复习池外。写侧补同一口径：
         // 0 值按未排程处理，走 resetReview（无条件写 now/0），已有真实种子仍是幂等覆盖。

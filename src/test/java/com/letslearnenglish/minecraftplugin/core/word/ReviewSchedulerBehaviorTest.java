@@ -193,7 +193,7 @@ class ReviewSchedulerBehaviorTest {
         ReviewScheduler scheduler = newScheduler();
 
         // 出厂 5 个档位（索引 0..4）。recordReview 每答对一次 +1 且无上限
-        // （PlayerDataStore:1721 merge(wordLower, 1, Integer::sum)），
+        // （PlayerDataStore:1951 merge(wordLower, 1, Integer::sum)），
         // 所以第 6 次复习后 reviewCount=5 —— 直接下标 reviewIntervalsMs[5] 就是 AIOOBE。
         lastReviewTimes.put("apple", now() - 31 * DAY);
         reviewCounts.put("apple", 5);
@@ -609,7 +609,7 @@ class ReviewSchedulerBehaviorTest {
      *
      * <p>这是「到期判据只许有一份实现」的行为侧证明 —— 两份循环在各自自洽时都绿，
      * 只有把两个出口放在同一份数据上对比才能发现分叉（玩家看到「说 3 个、点进去给 2 个」）。
-     * 夹具刻意覆盖全部四条分支：到期 / 未到期 / {@code lastReview<=0} 哨兵 /
+     * 夹具刻意覆盖全部五条分支：到期 / 未到期 / {@code lastReview<=0} 哨兵 /
      * mastered 池 / {@code reviewCount} 缺键。
      */
     @Test
