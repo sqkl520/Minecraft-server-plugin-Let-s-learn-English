@@ -435,8 +435,8 @@ class ProfileDuelRowGuardTest {
         DatabaseManager databaseManager = mock(DatabaseManager.class);
         when(plugin.isEnabled()).thenReturn(true);
         when(plugin.getDatabaseManager()).thenReturn(databaseManager);
-        when(databaseManager.getDuelStats(any(UUID.class)))
-                .thenReturn(new DatabaseManager.DuelStats(4, 1));
+        when(databaseManager.getDuelStatsWithStatus(any(UUID.class)))
+                .thenReturn(DatabaseManager.DuelStatsRead.present(4, 1));
         when(databaseManager.getDuelWinStreak(any(UUID.class))).thenReturn(0);
 
         BukkitScheduler scheduler = mock(BukkitScheduler.class);
@@ -539,9 +539,9 @@ class ProfileDuelRowGuardTest {
             DatabaseManager databaseManager = mock(DatabaseManager.class);
             when(plugin.isEnabled()).thenReturn(true);
             when(plugin.getDatabaseManager()).thenReturn(databaseManager);
-            when(databaseManager.getDuelStats(any(UUID.class))).thenAnswer(inv -> {
+            when(databaseManager.getDuelStatsWithStatus(any(UUID.class))).thenAnswer(inv -> {
                 probe.value = inv.getArgument(0);
-                return new DatabaseManager.DuelStats(4, 1);
+                return DatabaseManager.DuelStatsRead.present(4, 1);
             });
             // L4：连胜与战绩同批取。显式给 0 —— 本类只关心「有没有按时查、查的是谁」。
             when(databaseManager.getDuelWinStreak(any(UUID.class))).thenAnswer(inv -> {

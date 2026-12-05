@@ -255,7 +255,7 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
      * R-48（性能）：{@code %lle_duel_wins%} 的独立值缓存 —— 与 {@link #rankCache}
      * 同构（{@code ConcurrentHashMap} + 过期时刻 + 短窗口去重），换的只是值域。
      *
-     * <p><b>为什么必须异步</b>：胜场来自 {@code DatabaseManager.getDuelStats}，它的
+     * <p><b>为什么必须异步</b>：胜场来自 {@code DatabaseManager.getDuelStatsWithStatus}，它的
      * javadoc 明写「同步阻塞读，禁止主线程调用」—— 里面是两条 COUNT 并抢
      * {@code connectionLock}。而 PAPI 的 {@link #onRequest} 由计分板插件在<b>主线程</b>
      * 求值，外层 30s 缓存又按玩家分键，于是「挂 20 人的计分板」= 每 30 秒 20 次主线程
@@ -391,7 +391,7 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
     /**
      * R-48：{@code %lle_duel_wins%} 的「在途/未知」窗口（毫秒），复用名次的 10s。
      *
-     * <p>之所以不取金币的 1s：{@code getDuelStats} 是两条 COUNT，在 MySQL 远程库慢时
+     * <p>之所以不取金币的 1s：{@code getDuelStatsWithStatus} 是两条 COUNT，在 MySQL 远程库慢时
      * 可能超过 1 秒，1s 窗口会在首个读还没回来时被计分板的下一秒刷新再排一次同量级查询。
      * 窗口必须覆盖一次读的耗时才叫去重（与 {@link #RANK_SENTINEL_TTL_MILLIS} 同理由）。
      */
@@ -815,7 +815,7 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
             }
             case "duel_wins" -> {
                 // R-48（性能）：决斗胜场来自 duel_stats 的两条 COUNT 聚合
-                // （DatabaseManager.getDuelStats），是同步阻塞读，且它自己的 javadoc 明写
+                // （DatabaseManager.getDuelStatsWithStatus），是同步阻塞读，且它自己的 javadoc 明写
                 // 「禁止主线程调用」。而 PAPI 的 onRequest 正是跑在计分板插件的主线程上，
                 // 所以这里绝不能直连 —— 照 rank / coins 的既有范式走 getDuelWinsCached：
                 // 命中零 IO，未命中返回空串并在后台补读。
@@ -1303,34 +1303,32 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
      * {@link #scheduleAsync} 的 javadoc：{@code SchedulerRejectionCatchTest} 的扫描窗口
      * 要求守卫与派发紧邻）。
      *
-     * <p><b>失败口径</b>：运行期异常（连接层重连失败等，由 {@code DatabaseManager.getConnection}
-     * 抛出、{@code getDuelStats} 不接）落 {@code value = null} + 退避 TTL，<b>不记 WARNING</b> ——
-     * {@code getDuelStats} 内部已在 {@code SQLException} 分支记过一次带堆栈的 WARNING，
+     * <p><b>失败口径</b>：读数失败（三态 {@code readFailed}，或连接层运行期异常 —— 后者由
+     * {@code DatabaseManager.getConnection} 抛出、{@code getDuelStatsWithStatus} 不接）
+     * 落 {@code value = null} + 退避 TTL，<b>不记 WARNING</b> ——
+     * {@code getDuelStatsWithStatus} 内部已在失败分支记过一次带堆栈的 WARNING，
      * 这里再记一遍只会让同一故障在日志里出现两份。
      *
-     * <p><b>已知残余风险（故意记在这里，不要当成已解决的问题）</b>：
-     * {@code getDuelStats} 的 {@code SQLException} 分支返回 {@code (0, 0)}，
-     * 与「确实一场没赢过」<b>逐字节同形</b>且<b>不抛异常</b> —— 所以本方法<b>无法</b>把
-     * 「查询失败」与「真的零胜」区分开，失败会被当作已确认的 0 缓存 30 秒。
-     * 这正是 R22-D2 在金币上修掉的那个形状（当时的处置是给 {@code DatabaseManager}
-     * 加三态变体 {@code getCoinsEarnedWithStatus}）。本占位符<b>不做</b>那个改造：
-     * 它需要动 {@code DatabaseManager}（本批次禁改的文件），且决斗胜场是低频展示数字，
-     * 与金币（动钱）的量级不同。正确的后续处置是照 {@code CoinsEarnedRead} 的形状补一个
-     * {@code DuelStatsRead(wins, losses, readFailed)}，届时本方法改调三态版并让
-     * {@code readFailed} 落 {@code null}。在这之前：错误方向是「显示 0 而不是空串」，
-     * 不是「显示一个玩家从未拥有过的高胜场」，故不构成发错奖励一类的后果。
+     * <p><b>绝不把失败折成 0</b>：{@code 0} 是「查过了、确实一场没赢过」的已确认结论，
+     * 把「不知道」写成它就是编造事实。三态 {@code DuelStatsRead} 正是为此存在 —— 失败态的
+     * 载荷是 {@code null}（不是 {@code (0,0)}），所以这里必须同时判
+     * {@code read == null || read.readFailed()}（替身/mock 未桩时返回 {@code null}，
+     * 只判 {@code readFailed()} 会 NPE）。
      */
     private void loadDuelWinsIntoCache(UUID playerId) {
         Integer value = null;
         try {
-            DatabaseManager.DuelStats stats = plugin.getDatabaseManager().getDuelStats(playerId);
-            if (stats != null) {
-                value = stats.wins();
+            DatabaseManager.DuelStatsRead read =
+                    plugin.getDatabaseManager().getDuelStatsWithStatus(playerId);
+            if (read != null && !read.readFailed()) {
+                value = read.stats().wins();
             }
         } catch (RuntimeException e) {
             // 连接层运行期异常（重连失败等）：保持未知，等退避后重试。
             value = null;
         } finally {
+            // 失败即 null 的口径下「TTL 是否由 readFailed 驱动」与「value 是否为 null」
+            // 完全等价，因此不必再穿一个布尔进来多开一处不同步点。
             long ttl = value != null ? RANK_CACHE_TTL_MILLIS : DUEL_WINS_RETRY_TTL_MILLIS;
             maybeEvictDuelWins();
             duelWinsCache.put(playerId, new DuelWinsEntry(value,

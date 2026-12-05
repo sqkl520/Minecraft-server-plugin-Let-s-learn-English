@@ -242,8 +242,8 @@ public class ProfileGUI {
         // 以「if 块条件里出现 isDuelEnabled()」为锚点，钉住「占位落在模块门内」。
         // 每个主页打开多一次点读配置，代价可忽略。
         if (plugin.getConfigManager().isDuelEnabled()) {
-            // 主线程只放「加载中」占位；真正的取数在异步段（getDuelStats 是同步阻塞读，
-            // DatabaseManager:1600 明写禁止主线程调用）。
+            // 主线程只放「加载中」占位；真正的取数在异步段（getDuelStatsWithStatus 是同步
+            // 阻塞读，DatabaseManager#getDuelStatsWithStatus 的 javadoc 写着禁止主线程调用）。
             // 占位必须先于 openInventory 落进 inv：玩家开界面后到异步回填之间的这段时间
             // 看到的是「加载中…」而不是一个空槽（空槽=看上去这张主页没有这一行）。
             List<String> loadingLines = List.of(
@@ -471,8 +471,8 @@ public class ProfileGUI {
      *
      * <p><b>线程契约</b>：{@code getPlayerStats}（缓存 miss 时 {@code loadPlayerData}
      * 要扫 {@code word_progress} + {@code player_data}）、{@code getUnlockedCount}
-     * （miss 时全量查成就表）、{@code getDuelStats} / {@code getDuelWinStreak}
-     * （{@code DatabaseManager:1600} 明写禁止主线程调用）、以及 Vault 的
+     * （miss 时全量查成就表）、{@code getDuelStatsWithStatus} / {@code getDuelWinStreak}
+     * （{@code DatabaseManager#getDuelStatsWithStatus} 的 javadoc 明写禁止主线程调用）、以及 Vault 的
      * {@code getBalance}（多数经济实现背后是数据库）都是同步阻塞调用。因此本方法严格
      * 两段式：异步段只做取数，主线程段只做渲染（零 DB 调用），照
      * {@link #scheduleProfileBackfill} 的兄弟实现 {@code ChatHistoryGUI#openAsync} 同式。
@@ -553,12 +553,21 @@ public class ProfileGUI {
                 if (duelRowRendered) {
                     try {
                         DatabaseManager db = plugin.getDatabaseManager();
-                        duel = db.getDuelStats(target);
-                        streak = db.getDuelWinStreak(target);
+                        // 三态：读失败时 duel 保持 null —— 回填侧据此跳过渲染（slot 16 停在
+                        // 主线程已画的「加载中…」），并触发既有的 daily.load-failed 终态提示。
+                        // 判空必须写成 read == null || read.readFailed()（替身未桩时返回 null）。
+                        DatabaseManager.DuelStatsRead read = db.getDuelStatsWithStatus(target);
+                        if (read != null && !read.readFailed()) {
+                            duel = read.stats();
+                            // 连胜只在战绩已确认时才排：库坏时少付一次 50 行扫描与一条
+                            // 重复 WARNING，且 streak 只在 duel != null 时才有意义。
+                            streak = db.getDuelWinStreak(target);
+                        }
                     } catch (Exception e) {
-                        // DB 层内部已把 SQLException 降级成 (0,0)/0（见 getDuelStats 的
-                        // 异常分支），走到这里说明是接线/生命周期问题。保留「加载中」
-                        // 占位而不是伪造「暂无战绩」—— 后者会把「不知道」说成「没打过」。
+                        // SQLException 已在 DB 层折成 readFailed（见
+                        // getDuelStatsWithStatus 的异常分支），走到这里只可能是接线/生命周期
+                        // 问题。保留「加载中」占位而不是伪造「暂无战绩」—— 后者会把
+                        // 「不知道」说成「没打过」。
                         plugin.getLogger().log(Level.WARNING,
                                 "Failed to preload duel stats for " + target, e);
                     }

@@ -195,7 +195,7 @@ class MainThreadIoContractTest {
             // ---- DatabaseManager：全部是 JDBC ----
             "getCoinsEarned", "getChatHistoryCount", "getChatSessions", "getChatSession",
             "getSessionPreview", "getChatFeedback",
-            "getDuelStats", "getDuelWinStreak",
+            "getDuelStatsWithStatus", "getDuelWinStreak",
             "getOnboardingStep", "loadOnboardingStep",
             "getCheckInData", "loadCheckInData",
             "loadCheerers", "getCheerers", "countUnreadCheers", "getCheerStatsRow",
@@ -853,6 +853,56 @@ class MainThreadIoContractTest {
                 assertFalse(f.path().equals("gui/WrongBookGUI.java") && f.method().equals("render"),
                         "未注入的 render() 却被报出查库喵 —— 注入用例的变红无法归因到注入：" + f);
             }
+        }
+
+        /**
+         * <b>决斗战绩的三态读也必须被这条 lint 看见。</b>
+         *
+         * <p>为什么这条要常驻而不是手工验一次：{@code ProfileGUI.open} 用的是<b>局部变量
+         * 接收者</b>（{@code DatabaseManager db = plugin.getDatabaseManager(); db.xxx(...)}），
+         * 而 {@link #RECEIVER_DB} 只匹配字面的 {@code getDatabaseManager().name(} ——
+         * 所以在<b>名字禁止名单</b>之外，这条调用对 lint 是隐形的。名字登记一旦漏掉，
+         * 把这次查询搬回主线程不会有任何测试变红（也就是「静默失明」而不是「变红」）。
+         *
+         * <p>变异指向：把 {@code getDuelStatsWithStatus} 从 {@link #DB_READ_METHODS} 删掉
+         * → 本条红（{@code mine.isEmpty()} 成立）。
+         */
+        @Test
+        @DisplayName("R50：把 getDuelStatsWithStatus 注入 gui/ProfileGUI.open → 必须报出对应行号")
+        void injectedDuelStatsViolationIsCaught(@TempDir Path tmp) throws IOException {
+            Path rel = Path.of("com/letslearnenglish/minecraftplugin/gui/ProfileGUI.java");
+            String original = Files.readString(mainJavaRoot().resolve(rel), StandardCharsets.UTF_8);
+            String injected = "db.getDuelStatsWithStatus(target);";
+            String relKey = "gui/ProfileGUI.java";
+
+            assertEquals(0, findingsForMethod(original, relKey, "open").size(),
+                    "前置条件失败：ProfileGUI.open 目前已有主线程查库（"
+                            + findingsForMethod(original, relKey, "open")
+                            + "）—— 本用例的「注入后才红」失去归因力");
+
+            String mutated = injectAtMethodBodyStart(original, "open", injected);
+            Path mutatedFile = tmp.resolve(rel);
+            Files.createDirectories(mutatedFile.getParent());
+            Files.writeString(mutatedFile, mutated, StandardCharsets.UTF_8);
+
+            List<Finding> mine = new ArrayList<>();
+            for (Finding f : scan(tmp, Policy.defaults())) {
+                if (f.path().equals(relKey) && f.member().equals("getDuelStatsWithStatus")) {
+                    mine.add(f);
+                }
+            }
+            assertFalse(mine.isEmpty(),
+                    "注入 ProfileGUI.open 的决斗三态读没有被抓住喵 —— 该方法的接收者是局部变量 "
+                            + "（不是字面 getDatabaseManager() 链），所以只有 DB_READ_METHODS "
+                            + "这一档能看见它。名字漏登记 = 把查询搬回主线程也不会有人发现。"
+                            + "扫描根：" + tmp.toAbsolutePath());
+
+            int expectedLine = lineOf(mutated, mutated.indexOf(injected));
+            assertEquals(expectedLine, mine.get(0).line(),
+                    "报出的行号不是注入的那一处喵（期望 " + expectedLine + "，实际 "
+                            + mine.get(0).line() + "）。全部命中：" + mine);
+            assertEquals("open", mine.get(0).method(),
+                    "报出的方法名不是 open 喵 —— 注入点的方法归属算错了");
         }
 
         /**

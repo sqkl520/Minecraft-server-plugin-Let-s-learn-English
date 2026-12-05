@@ -22,13 +22,13 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 /**
- * 三个「已折叠成两态」的遗留读方法的<b>墓碑 lint</b>（不是行为测试）。
+ * 「已折叠成两态」的遗留读方法的<b>墓碑 lint</b>（不是行为测试）。
  *
- * <h2>这三个方法是什么，为什么必须永久消失</h2>
+ * <h2>这些方法是什么，为什么必须永久消失</h2>
  * 数据层为同一件事提供了两套读面：<b>三态版</b>（区分「有值 / 表空或未分配 / 读失败」）
  * 与<b>两态便利版</b>（把「读失败」折叠成 {@code 空 List} / {@code false} /
- * {@code null}）。三态版修好了所有调用方，两态版当时为了兼容留在仓库里，javadoc 写着
- * 「只准展示路径使用 / 不得用于判定」。
+ * {@code null} / {@code (0,0)}）。三态版修好了所有调用方，两态版当时为了兼容留在仓库里，
+ * javadoc 写着「只准展示路径使用 / 不得用于判定」。
  *
  * <p><b>javadoc 拦不住人。</b>两态版的返回值形状恰好是判定代码最爱的形状：
  * <ul>
@@ -37,15 +37,20 @@ import org.junit.jupiter.api.Test;
  *   <li>{@code isDailyChallengeWordsCompleted} → {@code boolean}：名字里就写着
  *       「是否完成」，调用方一看就想 {@code if (done)}；</li>
  *   <li>{@code minSeasonId} → {@code Integer}：调用方一看就想
- *       {@code if (id == null) // 首次启用}。</li>
+ *       {@code if (id == null) // 首次启用}；</li>
+ *   <li>{@code getDuelStats} → {@code DuelStats}：调用方一看就想
+ *       {@code stats.wins()} 直接渲染成数字，而失败态的 {@code (0,0)} 会变成
+ *       「这玩家一场没赢过」这条看起来完全可信的假事实（同形于前三个，但它的折叠形状
+ *       本身就是「一个可以直接显示的数值」—— 因此归入同一类判据）。</li>
  * </ul>
- * 这三个形状每一个都正好把「不知道」伪装成业务事实，缺陷立刻重现：当日挑战集翻倍
- * （奖励不可达）、昨日奖励永久作废、结算 sweep 谎报「首次启用」。
+ * 前三个形状每一个都正好把「不知道」伪装成业务事实，缺陷立刻重现：当日挑战集翻倍
+ * （奖励不可达）、昨日奖励永久作废、结算 sweep 谎报「首次启用」；第四个是计分板与
+ * 玩家主页把「读失败」发布成「确实零胜」。
  *
  * <h2>为什么这里是 lint 而不是行为测试</h2>
- * 要防的是<b>将来的某一次编辑</b>，而不是当前的运行时行为。当三个方法<b>不存在</b>时，
+ * 要防的是<b>将来的某一次编辑</b>，而不是当前的运行时行为。当这些方法<b>不存在</b>时，
  * 误用是编译错误 —— 那比任何断言都硬，所以本轮的首选处置是<b>删除</b>（已执行，
- * 见 {@code DatabaseManager} 里三处 {@code R12-F8} 墓碑注释）。
+ * 见 {@code DatabaseManager} 里四处 {@code R12-F8} / 决斗墓碑注释）。
  *
  * <p>编译器拦不住的只有一件事：<b>有人为了图省事把折叠版加回来</b>。加回来的那一刻
  * 全仓测试仍然全绿（新方法没人调用），下一个人就会用上它。这一类「绿灯下的静默退化」
@@ -54,14 +59,14 @@ import org.junit.jupiter.api.Test;
  *
  * <h2>四条 lint</h2>
  * <ol>
- *   <li><b>L1 墓碑</b>：{@code src/main/java} 下不得再出现三个两态方法的声明或调用
+ *   <li><b>L1 墓碑</b>：{@code src/main/java} 下不得再出现这些两态方法的声明或调用
  *       （剥注释 + 抹字符串后扫描）；</li>
- *   <li><b>L2 反向守卫</b>：三个<b>三态</b>方法必须仍在 —— 防止「L1 绿了」是通过
+ *   <li><b>L2 反向守卫</b>：对应的<b>三态</b>方法必须仍在 —— 防止「L1 绿了」是通过
  *       把三态版一起删掉达成的（那会让所有调用方编译失败，但也要让 lint 明确说出原因）；</li>
  *   <li><b>L3 折叠点</b>：{@code DailyChallengeManager.dbSaysAllWordsCompleted} 是唯一
  *       把三态折叠回 boolean 的地方，它必须<b>显式</b>比较 {@code COMPLETED}，
  *       且不得写成 {@code != READ_FAILED}（那个方向会把「未完成」读成「已完成」= 多发钱）；</li>
- *   <li><b>L4 反射兜底</b>：字符串字面量里不得出现这三个方法名（{@code getDeclaredMethod}
+ *   <li><b>L4 反射兜底</b>：字符串字面量里不得出现这些方法名（{@code getDeclaredMethod}
  *       之类的反射调用会绕过 L1 的调用点匹配）。</li>
  * </ol>
  *
@@ -82,7 +87,7 @@ class TwoStateLegacyLintTest {
     /** 主源码根；lint 只在 {@code src/main/java} 上生效（测试自己调用不算误用）。 */
     private static final Path MAIN_JAVA = Paths.get("src/main/java");
 
-    /** 数据层文件（三个方法曾在此声明）。 */
+    /** 数据层文件（这些方法曾在此声明）。 */
     private static final String DB_MANAGER =
             "src/main/java/com/letslearnenglish/minecraftplugin/data/DatabaseManager.java";
 
@@ -94,14 +99,16 @@ class TwoStateLegacyLintTest {
      * 两态方法的调用/声明形态。
      *
      * <p>用 {@code \s*\(} 而不是裸词：{@code getDailyChallengeWordsProgress} 是<b>另一个
-     * 仍然合法的方法</b>，裸词匹配会把它一起判红。{@code \b} 保证不从更长的标识符中间开始。
+     * 仍然合法的方法</b>，裸词匹配会把它一起判红；{@code getDuelStatsWithStatus} 同理 ——
+     * 它后面跟的是 {@code W} 不是 {@code (}，故不会被 {@code getDuelStats} 那一支误命中。
+     * {@code \b} 保证不从更长的标识符中间开始。
      */
     private static final Pattern TWO_STATE_CALL = Pattern.compile(
-            "\\b(getDailyChallengeWords|isDailyChallengeWordsCompleted|minSeasonId)\\s*\\(");
+            "\\b(getDailyChallengeWords|isDailyChallengeWordsCompleted|minSeasonId|getDuelStats)\\s*\\(");
 
-    /** 反射兜底：字符串字面量里出现这三个名字（{@code getDeclaredMethod("minSeasonId")}）。 */
+    /** 反射兜底：字符串字面量里出现这些名字（{@code getDeclaredMethod("minSeasonId")}）。 */
     private static final Pattern TWO_STATE_LITERAL = Pattern.compile(
-            "\"(getDailyChallengeWords|isDailyChallengeWordsCompleted|minSeasonId)\"");
+            "\"(getDailyChallengeWords|isDailyChallengeWordsCompleted|minSeasonId|getDuelStats)\"");
 
     // ==================================================================
     // L1：墓碑
@@ -133,15 +140,18 @@ class TwoStateLegacyLintTest {
                     "    var tri = db.loadWordChallengeCompletion(p, d);",
                     "    var load = db.loadDailyChallengeWords(p, d);",
                     "    var range = db.loadMinSeasonId();",
+                    "    var d = db.getDuelStats(p);",
+                    "    var dOk = db.getDuelStatsWithStatus(p);",
                     "}");
 
             List<String> hits = twoStateCallsIn(synthetic);
 
             assertEquals(List.of("isDailyChallengeWordsCompleted", "getDailyChallengeWords",
-                            "minSeasonId"),
+                            "minSeasonId", "getDuelStats"),
                     hits,
-                    "判定函数必须命中三处两态调用，且<b>不得</b>命中 "
-                            + "getDailyChallengeWordsProgress（仍合法的另一个方法）与三态版。"
+                    "判定函数必须命中四处两态调用，且<b>不得</b>命中 "
+                            + "getDailyChallengeWordsProgress（仍合法的另一个方法）、"
+                            + "getDuelStatsWithStatus（三态版）与其它三态版。"
                             + "实际命中：" + hits);
 
             assertTrue(twoStateCallsIn("// 只有注释：db.minSeasonId()\n").isEmpty(),
@@ -170,24 +180,25 @@ class TwoStateLegacyLintTest {
 
             assertTrue(offenders.isEmpty(),
                     "两态遗留读方法又出现在主源码里了：\n" + String.join("\n", offenders)
-                            + "\n\n这三个方法（getDailyChallengeWords / "
-                            + "isDailyChallengeWordsCompleted / minSeasonId）把「读失败」"
-                            + "折叠成空 List / false / null，与「业务上确实没有」逐字节同形。"
-                            + "误用的后果是当日挑战集翻倍导致奖励不可达、昨日奖励永久作废、"
-                            + "结算 sweep 谎报「首次启用」。请改用三态版："
+                            + "\n\n这些方法（getDailyChallengeWords / "
+                            + "isDailyChallengeWordsCompleted / minSeasonId / getDuelStats）把"
+                            + "「读失败」折叠成空 List / false / null / (0,0)，与「业务上确实没有」"
+                            + "逐字节同形。误用的后果是当日挑战集翻倍导致奖励不可达、昨日奖励"
+                            + "永久作废、结算 sweep 谎报「首次启用」、计分板把「不知道」显示成"
+                            + "「确实一场没赢过」。请改用三态版："
                             + "loadDailyChallengeWords / loadWordChallengeCompletion / "
-                            + "loadMinSeasonId，并显式写出「未知」怎么办。");
+                            + "loadMinSeasonId / getDuelStatsWithStatus，并显式写出「未知」怎么办。");
         }
 
         /** 声明点必须真的不在了（而不是「有声明但没人调用」）。 */
         @Test
-        @DisplayName("DatabaseManager 里三个两态方法已删除（不是只删了调用点）")
+        @DisplayName("DatabaseManager 里这些两态方法已删除（不是只删了调用点）")
         void declarationsAreGone() throws IOException {
             String src = stripComments(Files.readString(Paths.get(DB_MANAGER),
                     StandardCharsets.UTF_8));
 
             for (String name : List.of("getDailyChallengeWords",
-                    "isDailyChallengeWordsCompleted", "minSeasonId")) {
+                    "isDailyChallengeWordsCompleted", "minSeasonId", "getDuelStats")) {
                 // 只认「带访问修饰符 + 返回类型 + 方法名 + (」的声明形态，且中间<b>不许</b>
                 // 出现 `=`：否则 `private final Foo x = db.getMinSeasonId();` 这种
                 // 「字段初始化里的调用」会被误判成声明（本 lint 要抓的是声明本身）。
@@ -211,14 +222,14 @@ class TwoStateLegacyLintTest {
     class L2 {
 
         /**
-         * 三态版三个方法必须仍是 {@code DatabaseManager} 的公开方法。
+         * 三态版对应方法必须仍是 {@code DatabaseManager} 的公开方法。
          *
          * <p>反向守卫的意义：L1 与 L2 一起才构成「两态没了、三态还在」。只有 L1 时，
          * 一次「把整个读面删掉」的重构也能让它变绿 —— 那时所有调用方都编译不过，
          * 报错却指向调用方，容易让人以为是调用方写错。
          */
         @Test
-        @DisplayName("loadDailyChallengeWords / loadWordChallengeCompletion / loadMinSeasonId 仍在")
+        @DisplayName("loadDailyChallengeWords / loadWordChallengeCompletion / loadMinSeasonId / getDuelStatsWithStatus 仍在")
         void triStateCounterpartsStillExist() throws IOException {
             String src = stripComments(Files.readString(Paths.get(DB_MANAGER),
                     StandardCharsets.UTF_8));
@@ -226,7 +237,8 @@ class TwoStateLegacyLintTest {
             for (String signature : List.of(
                     "DailyChallengeWordsLoad loadDailyChallengeWords(",
                     "WordChallengeCompletion loadWordChallengeCompletion(",
-                    "SeasonIdRange loadMinSeasonId(")) {
+                    "SeasonIdRange loadMinSeasonId(",
+                    "DuelStatsRead getDuelStatsWithStatus(")) {
                 assertTrue(src.contains(signature),
                         "三态版 " + signature + " 不见了。L1 的「两态已消失」只能在三态"
                                 + "仍在的前提下才是有意义的保证 —— 否则整个读面都没了。");
@@ -235,12 +247,13 @@ class TwoStateLegacyLintTest {
 
         /** 三态版的消费点必须存在，否则「两态删了」可能是因为根本没人读了。 */
         @Test
-        @DisplayName("三个三态方法在主源码里都至少有一个调用点")
+        @DisplayName("这些三态方法在主源码里都至少有一个调用点")
         void triStateMethodsAreConsumed() throws IOException {
             String all = allMainSourcesStripped();
 
             for (String name : List.of("loadDailyChallengeWords",
-                    "loadWordChallengeCompletion", "loadMinSeasonId")) {
+                    "loadWordChallengeCompletion", "loadMinSeasonId",
+                    "getDuelStatsWithStatus")) {
                 assertTrue(Pattern.compile("\\b" + name + "\\s*\\(").matcher(all).find(),
                         "三态方法 " + name + " 在主源码里没有任何调用点。若它真的不再被需要，"
                                 + "请连同本 lint 的 L2 一起删除 —— 但不要留下「两态删了、"
@@ -297,7 +310,7 @@ class TwoStateLegacyLintTest {
     // ==================================================================
 
     @Nested
-    @DisplayName("L4 —— 字符串字面量里不得出现这三个名字")
+    @DisplayName("L4 —— 字符串字面量里不得出现这些名字")
     class L4 {
 
         /**

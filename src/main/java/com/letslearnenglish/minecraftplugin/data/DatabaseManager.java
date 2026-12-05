@@ -2554,6 +2554,60 @@ public class DatabaseManager {
     }
 
     /**
+     * 玩家累计战绩的<b>三态版</b>：可分辨「读失败」。
+     *
+     * <p>形状照 {@link Last7DaysStatsRead}（聚合投影 + 布尔状态位挂外层）；
+     * 失败态载荷照 {@link CheckInLoad}（{@code null}，不是占位的 {@code (0, 0)}）。
+     * 命名照 {@link CoinsEarnedRead} / {@link StatsCountRead}（{@code get*WithStatus}
+     * 配 {@code *Read}）。
+     *
+     * <p><b>为什么载荷是 null 而不是 (0,0)</b>：{@code (0,0)} 与「确实一场没赢过」
+     * 逐字节同形，任何漏判 {@link #readFailed()} 的解引用都会静默复活本类要修的那个
+     * 缺陷；{@code null} 让漏判变成 {@link NullPointerException}，而 NPE 在两个消费方
+     * （{@code LLEPapiExpansion.loadDuelWinsIntoCache}、{@code ProfileGUI} 的回填段）
+     * 既有的 {@code catch} 里都落成「未知」，方向安全。
+     *
+     * <p><b>为什么是 boolean 而不是 enum</b>：与 {@link StatsCountRead} 同因 —— 两条
+     * {@code COUNT(*)} 恒各返回一行，不存在「无行 ≡ 0」这一档需要<b>分辨</b>，{@code 0}
+     * 就是真值，于是状态位只有「已确认 / 读失败」两档。
+     *
+     * <p><b>那 {@code rs.next() == false} 怎么算</b>：按<b>读失败</b>处理（见
+     * {@link #getDuelStatsWithStatus} 的 no-row 分支），不是按 0 处理 —— 它只可能来自
+     * 驱动/语句异常，猜 0 正是本方法要修的那个缺陷。这与上一段并不矛盾：no-row 不是第三种
+     * <b>状态</b>，而是被<b>归入</b>失败这一档，所以状态位仍然只需要一个布尔。反过来说，
+     * 若哪天 no-row 需要与 {@code SQLException} 分别对待（例如给不同的重试策略或不同的
+     * 日志措辞），那才是必须升级成 enum 的时刻 —— 今天两者走同一条退避重试，没有可分辨的
+     * 行为差异。
+     *
+     * <p><b>为什么不做「部分可用」</b>：两条 COUNT 在同一个连接、同一把
+     * {@code connectionLock} 内顺序执行，第一条成第二条败的成因几乎必然让第一条也失去
+     * 意义；而唯一的双值消费方要算胜率 {@code wins/(wins+losses)}，返回
+     * {@code (3, 0) + readFailed=true} 一旦漏判会渲染出 100% 胜率的编造数字，比「未知」严重。
+     * 故任一失败报整体失败。
+     *
+     * <p><b>已否决的方案</b>：不采用 {@code DuelStatsRead(wins, losses, readFailed)} 扁平
+     * 形状（违反本类 {@code WordChallengeSnapshotLoad} 的 javadoc 所述规则：状态位挂外层
+     * 记录、内层载荷保持纯数据体）；不给 {@link DuelStats} 加第三分量（{@link DuelStats#total()}
+     * / {@link DuelStats#winRate()} 在失败态语义含糊）；不改成「读失败时抛异常」
+     * （本类 12 个三态记录 vs 1 个抛型读，且抛型先例 {@code getOnboardingStep} 的前提是
+     * 「旧签名无法表达读失败」，本次造得出的签名能表达）。
+     *
+     * @param stats      库内战绩；{@code readFailed=true} 时恒 {@code null}，
+     *                   解引用前必须判 {@link #readFailed()}
+     * @param readFailed {@code true} = 本次查询/连接失败（已记 WARNING），结果未知，不得当作 0
+     */
+    public record DuelStatsRead(DuelStats stats, boolean readFailed) {
+
+        /** 读失败的共享实例（一次故障期可能被多个玩家各读一次，不必每次新建对象）。 */
+        public static final DuelStatsRead FAILED = new DuelStatsRead(null, true);
+
+        /** 已确认值（{@code 0} 是<b>真值</b> —— 查过了、确实一场没赢过）。 */
+        public static DuelStatsRead present(int wins, int losses) {
+            return new DuelStatsRead(new DuelStats(wins, losses), false);
+        }
+    }
+
+    /**
      * R10：落一场决斗战绩（追加写，一场一行）。
      *
      * <p>静默降级：SQLException 只记 WARNING（写失败最坏后果 = 少一条历史战绩，
@@ -2591,47 +2645,80 @@ public class DatabaseManager {
         }
     }
 
+    /*
+     * 这里曾有 {@code public DuelStats getDuelStats(UUID)}（读失败 → {@code (0,0)} 的两态
+     * 读面）。已删除，且<b>不得</b>重新引入 —— 「库抖了一下」与「确实一场没赢过」在返回值上
+     * 逐字节同形，且它<b>不抛异常</b>，于是上游三层缓存（PAPI 的值缓存 → 占位符外层缓存 →
+     * PAPI 求值）读到的「已确认 0」全是伪造的，还会按确认值的 TTL 冻住。
+     * 唯一的正确用法是三态版 {@link #getDuelStatsWithStatus(UUID)} 并显式区分
+     * {@code readFailed}。处置照 {@code TwoStateLegacyLintTest} 的优先顺序是<b>删除</b>而非
+     * 留成一行委托 —— 载荷定成 {@code null} 之后委托写不出来，只能写成
+     * {@code readFailed() ? new DuelStats(0, 0) : stats()}，等于把要消灭的折叠原封不动装回
+     * 一个名字更短、自动补全排更前的入口。
+     */
+
     /**
-     * R10：玩家累计胜负场次（赢/输两列各一次 COUNT，同一连接内顺序执行）。
+     * R10：玩家累计胜负场次（赢/输两列各一次 COUNT，同一连接内顺序执行）——
+     * {@link DuelStatsRead} 三态版的唯一生产读入口。
      *
      * <p>索引支撑：两个 COUNT 分别命中 {@code idx_duel_winner_date} /
      * {@code idx_duel_loser_date} 的前导列，均为索引覆盖计数，非全表扫。
-     * 异常 → 空战绩（wins=0, losses=0）+ WARNING（降级：展示层显示"暂无战绩"，
-     * 不是"显示为全败"）。
      *
-     * @param player the player
-     * @return 累计战绩（永不为 null）
+     * <p><b>失败口径</b>：{@code SQLException} → {@link DuelStatsRead#FAILED}（载荷
+     * {@code null}）+ 一条带堆栈的 WARNING。这条 WARNING 是<b>全链路唯一的第一手失败信号</b>
+     * —— 上层 {@code LLEPapiExpansion.loadDuelWinsIntoCache} 刻意不再记第二份，因为它自己
+     * 的 {@code catch (RuntimeException)} 只兜连接层运行期异常。删掉这行日志等于让失败变
+     * 静默，那时上游的 STALE/空串就没有任何可诊断依据了。
+     *
+     * <p><b>无行按失败处理</b>：{@code COUNT(*)} 恒返回一行，所以 {@code rs.next() == false}
+     * 只可能来自驱动/语句异常。这时按「未知」处理而不是猜「0 场」—— 猜 0 正是本方法要修的
+     * 那个缺陷（同 {@code getTotalWordCountWithStatus} 的 no-row 口径）。
+     *
+     * <p><b>线程契约</b>：同步阻塞读（两条 COUNT 并抢 {@code connectionLock}），
+     * <b>禁止主线程调用</b>。PAPI 侧经 {@code LLEPapiExpansion.getDuelWinsCached} 的异步
+     * 补读，GUI 侧经 {@code ProfileGUI.scheduleProfileBackfill} 的异步段。
+     *
+     * @param player 目标玩家（非 null）
+     * @return 三态结果（永不为 null）；{@code readFailed=true} 时 {@code stats()} 为 {@code null}
      */
-    public DuelStats getDuelStats(UUID player) {
+    public DuelStatsRead getDuelStatsWithStatus(UUID player) {
         String winSql = "SELECT COUNT(*) FROM " + tablePrefix
                 + "duel_stats WHERE winner_uuid = ?";
         String lossSql = "SELECT COUNT(*) FROM " + tablePrefix
                 + "duel_stats WHERE loser_uuid = ?";
         synchronized (connectionLock) {
             try {
-                int wins = 0;
-                int losses = 0;
+                int wins;
+                int losses;
                 try (PreparedStatement stmt = getConnection().prepareStatement(winSql)) {
                     stmt.setString(1, player.toString());
                     try (ResultSet rs = stmt.executeQuery()) {
-                        if (rs.next()) {
-                            wins = rs.getInt(1);
+                        if (!rs.next()) {
+                            plugin.getLogger().warning(
+                                    "Duel win count returned no row for " + player
+                                            + "; treating it as a failed read");
+                            return DuelStatsRead.FAILED;
                         }
+                        wins = rs.getInt(1);
                     }
                 }
                 try (PreparedStatement stmt = getConnection().prepareStatement(lossSql)) {
                     stmt.setString(1, player.toString());
                     try (ResultSet rs = stmt.executeQuery()) {
-                        if (rs.next()) {
-                            losses = rs.getInt(1);
+                        if (!rs.next()) {
+                            plugin.getLogger().warning(
+                                    "Duel loss count returned no row for " + player
+                                            + "; treating it as a failed read");
+                            return DuelStatsRead.FAILED;
                         }
+                        losses = rs.getInt(1);
                     }
                 }
-                return new DuelStats(wins, losses);
+                return DuelStatsRead.present(wins, losses);
             } catch (SQLException e) {
                 plugin.getLogger().log(Level.WARNING,
                         "Failed to get duel stats for " + player, e);
-                return new DuelStats(0, 0);
+                return DuelStatsRead.FAILED;
             }
         }
     }
@@ -2648,7 +2735,20 @@ public class DatabaseManager {
      * <p>语义边界：窗口内全胜且恰好用满 50 行时，返回值会是 50（可能低估真实连胜，
      * 不虚报）；30 场以内完全精确。异常 → 0 + WARNING。
      *
-     * <p>线程契约：同步阻塞读，禁止主线程调用（与 {@link #getDuelStats} 同）。
+     * <p><b>为什么这一处刻意保留「异常 → 0」而不三态化（不是漏改）</b>：{@code 0} 在本方法
+     * 上<b>从不作为数字被渲染</b> —— {@code DuelStatsText.render} 只在 {@code streak > 0}
+     * 时才追加连胜行（{@code DuelStatsText:112}），该契约由
+     * {@code DuelStatsTextTest.nonPositiveStreakNeverRenders}（0 与 -2 双向）钉住。因此
+     * 「读失败」与「确认 0 连胜」的可观众结果<b>逐元素相同</b>，三态化在展示层产不出任何
+     * 差别；反过来，它要把 {@code ProfileSnapshot.streak} / {@code applyDuelRow} /
+     * {@code render} 三处 {@code int} 形参改成可空，并在 {@code streak > 0} 的自动拆箱处
+     * 引入一条新的 NPE 路径（「战绩读成功 + 连胜读失败」可达，该组合今天零测试覆盖）。
+     *
+     * <p><b>什么情况下必须回来改</b>：一旦出现把连胜<b>当数字展示</b>的消费方（新增
+     * {@code %lle_duel_streak%} 占位符、或连胜排行榜），它就和当年的 {@code getDuelStats}
+     * 一样必须三态化 —— 那时这个 0 会第一次变成「发布一条可能为假的事实」。
+     *
+     * <p>线程契约：同步阻塞读，禁止主线程调用（与 {@link #getDuelStatsWithStatus} 同）。
      *
      * @param player the player
      * @return 当前连胜场数（0 = 无胜绩或最近一场为负）

@@ -321,7 +321,7 @@ class PapiRawPlaceholderTest {
     @Test
     @DisplayName("A4：所有纯数字占位符都能被 parse —— 这是「第三方能不能用」的唯一判据")
     void everyNumericPlaceholderParses() {
-        when(db.getDuelStats(TARGET_ID)).thenReturn(new DatabaseManager.DuelStats(2, 1));
+        when(db.getDuelStatsWithStatus(TARGET_ID)).thenReturn(DatabaseManager.DuelStatsRead.present(2, 1));
         // 让补读就地执行，好在同一个用例里观察到「空串 → 数字」的全过程
         // （若挂起异步任务，duel_wins 永远是空串，这条断言就失去意义）。
         runInline = true;
@@ -441,7 +441,7 @@ class PapiRawPlaceholderTest {
     @Test
     @DisplayName("D1：duel_wins 首轮空串、补读后是胜场数（主线程不碰 DB）")
     void duelWinsIsBackfilledAsynchronously() {
-        when(db.getDuelStats(TARGET_ID)).thenReturn(new DatabaseManager.DuelStats(4, 2));
+        when(db.getDuelStatsWithStatus(TARGET_ID)).thenReturn(DatabaseManager.DuelStatsRead.present(4, 2));
 
         assertEquals("", plain("duel_wins"),
                 "未命中必须是空串，不是 \"0\" —— 0 是「确实一场没赢过」的已确认结论，"
@@ -455,7 +455,7 @@ class PapiRawPlaceholderTest {
     @Test
     @DisplayName("D2：duel_wins 在途窗口内只排一次读（计分板每秒刷新不会堆查询）")
     void duelWinsLoadIsDeduplicated() {
-        when(db.getDuelStats(TARGET_ID)).thenReturn(new DatabaseManager.DuelStats(1, 0));
+        when(db.getDuelStatsWithStatus(TARGET_ID)).thenReturn(DatabaseManager.DuelStatsRead.present(1, 0));
 
         for (int i = 0; i < 5; i++) {
             assertEquals("", plain("duel_wins"), "在途窗口内一律空串");
@@ -471,12 +471,107 @@ class PapiRawPlaceholderTest {
         // runInline 必须先设：首个取值本身就是「未命中 → 排任务」，排的那个任务
         // 就地跑完才能让第二轮看到结论。顺序反过来会让首轮的空串被外层缓存冻住。
         runInline = true;
-        when(db.getDuelStats(TARGET_ID)).thenReturn(new DatabaseManager.DuelStats(0, 0));
+        when(db.getDuelStatsWithStatus(TARGET_ID)).thenReturn(DatabaseManager.DuelStatsRead.present(0, 0));
 
         assertEquals("", plain("duel_wins"), "首轮在途 → 空串");
         assertEquals("0", plain("duel_wins"),
                 "查过了、确实一场没赢 —— 这是确定性结论，必须显示 0。"
                         + "返空串会让「零胜玩家」在排行榜上一直缺行");
+
+        // 确认值的 TTL 必须落在 30 秒那一档 —— 这是 D4 的退避 TTL 断言的镜像。
+        // 没有这一条的话，把 finally 里的三元式写成无条件用退避 TTL（成功也走 15 秒）
+        // 不会有任何测试变红：D4 只断言失败方向落在 15 秒区间，两条 COUNT 从每人 30 秒
+        // 一次变成 15 秒一次这件事对测试完全不可见。计分板刷新是主要触发源，正是
+        // loadDuelWinsIntoCache 注释里点名要防的那件事。
+        Object confirmedEntry = duelWinsCacheEntries().get(TARGET_ID);
+        assertNotNull(confirmedEntry, "确认值必须留在内层缓存里");
+        assertEquals(0, readField(confirmedEntry, "value"), "缓存里必须是已确认的 0（不是 null）");
+        long confirmedTtl = ((Long) readField(confirmedEntry, "expiresAt")) - System.currentTimeMillis();
+        assertTrue(confirmedTtl > 15_000L && confirmedTtl <= 30_000L,
+                "已确认值的 TTL 必须是 30 秒那一档，实际剩余 " + confirmedTtl + "ms。"
+                        + "落在 15 秒那一档说明 finally 的三元式被写成了无条件退避 —— "
+                        + "表现是 duel_stats 的两条 COUNT 查询量翻倍，而所有用例仍全绿");
+    }
+
+    @Test
+    @DisplayName("D4：duel_wins 读失败时输出空串、落退避 TTL —— 三态真的能分辨失败")
+    void failedDuelWinsReadStaysEmptyInsteadOfFakeZero() {
+        // 本用例是 D1/D3/A4 的「不可分割的另一半」：那三条钉「读到值就显示值」，
+        // 这一条钉「读失败不显示值」。任何一方被放宽，失败方向就会一起坏掉。
+        runInline = true;
+        when(db.getDuelStatsWithStatus(TARGET_ID))
+                .thenReturn(DatabaseManager.DuelStatsRead.FAILED);
+
+        assertEquals("", plain("duel_wins"), "首轮在途 → 空串");
+        // 假如实现把 readFailed 折成 0，这里会是 "0" —— 那正是本用例要消灭的形状。
+        assertEquals("", plain("duel_wins"),
+                "读失败必须一直是空串。返 \"0\" 等于把「不知道」发布成「确实一场没赢过」，"
+                        + "而那个假 0 还会按确认值的 30 秒 TTL 冻住");
+
+        // 内层缓存条目：值必须是 null（不是 0），且 TTL 落在退避区间。
+        Map<?, ?> duelCache = duelWinsCacheEntries();
+        assertEquals(1, duelCache.size(), "应恰好为该玩家留 1 条缓存条目");
+        Object entry = duelCache.get(TARGET_ID);
+        assertNotNull(entry, "缓存条目的键必须是目标玩家 UUID");
+        assertEquals(null, readField(entry, "value"),
+                "失败条目必须落 value = null（未知）。落 0 就是把失败折成了已确认的结论");
+        long ttl = ((Long) readField(entry, "expiresAt")) - System.currentTimeMillis();
+        // 下界不可省：在途哨兵的 TTL 恰好是 10 秒，只写上界的话「补读根本没写回
+        // （条目还停在哨兵）」的实现也会全绿 —— 那是自证桩。
+        assertTrue(ttl > 10_000L && ttl <= 15_000L,
+                "失败必须落退避 TTL（约 15 秒），实际剩余 " + ttl + "ms。"
+                        + "落在 30 秒那一档说明失败被当成了确认值；"
+                        + "落在 10 秒那一档说明补读没有写回，条目还停在在途哨兵");
+
+        // 证明这一轮真的去读了，而不是从头到尾只命中了哨兵条目。
+        verify(db, org.mockito.Mockito.times(1)).getDuelStatsWithStatus(TARGET_ID);
+
+        // 外层 30 秒缓存不得持有这个失败结果（空串不缓存），否则恢复后还要多等一个 TTL。
+        assertNull(outerCacheValue("duel_wins"),
+                "读失败的空串被写进了外层缓存 —— shouldCacheOuter 的「空串不缓存」判据失效，"
+                        + "库恢复后玩家还要多等 30 秒才看到真实胜场");
+    }
+
+    /** 反射读私有 {@code duelWinsCache}（与 {@code installExpiredRankEntry} 同一套两层手法）。 */
+    @SuppressWarnings("unchecked")
+    private Map<UUID, Object> duelWinsCacheEntries() {
+        try {
+            Field f = LLEPapiExpansion.class.getDeclaredField("duelWinsCache");
+            f.setAccessible(true);
+            return (Map<UUID, Object>) f.get(expansion);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("读不到私有 duelWinsCache（字段被改名了？请同步本用例）", e);
+        }
+    }
+
+    /** 反射读任意对象的私有字段（{@code DuelWinsEntry} 的字段是 final）。 */
+    private static Object readField(Object target, String name) {
+        try {
+            Field f = target.getClass().getDeclaredField(name);
+            f.setAccessible(true);
+            return f.get(target);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("读不到 " + target.getClass().getSimpleName() + "." + name
+                    + "（字段被改名了？请同步本用例）", e);
+        }
+    }
+
+    /** 外层 30 秒缓存里该 params 的条目值（null = 未缓存）。 */
+    private Object outerCacheValue(String params) {
+        try {
+            Field f = LLEPapiExpansion.class.getDeclaredField("cache");
+            f.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> map = (Map<String, Object>) f.get(expansion);
+            for (Map.Entry<String, Object> e : map.entrySet()) {
+                if (e.getKey().contains("|" + params + "|")) {
+                    return readField(e.getValue(), "value");
+                }
+            }
+            return null;
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("读不到外层 cache（字段被改名了？请同步本用例）", e);
+        }
     }
 
     /**

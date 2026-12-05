@@ -69,8 +69,10 @@ public final class DuelStatsText {
      * <p>返回列表的 <b>第 0 项固定是标签行</b>（调用方用作 displayName），其余作为 lore。
      * 调用方不得假设固定长度：隐藏态 1 行、零场次 2 行、正常 3~4 行。
      *
-     * @param stats      累计战绩；{@code null} 按 {@code (0, 0)} 处理（防御：DB 层承诺
-     *                   非 null，但展示路径不该因一次违约就把整个主页打崩）
+     * @param stats      累计战绩；{@code null} = <b>未知</b>（本层只渲染已确认的战绩）——
+     *                   渲染成 {@link #KEY_LOADING}，<b>绝不</b>渲染成 {@link #KEY_NONE}：
+     *                   后者是把「不知道」说成「没打过」。注意未知分支在 {@code hideValues}
+     *                   早退之后，隐私态下连「有没有打过」都不透露
      * @param streak     当前连胜场数；{@code <= 0} 不显示连胜行
      * @param hideValues true = 只返回标签行（他人主页且对方关闭 showResults）
      * @param msg        i18n 取值函数：key → 已转颜色码的文案；查不到时<b>应返回空串</b>
@@ -93,7 +95,17 @@ public final class DuelStatsText {
             return Collections.singletonList(label);
         }
 
-        DuelStats safe = (stats != null) ? stats : new DuelStats(0, 0);
+        // 未知（调用方违约，或未来某个调用方没做三态分流）。绝不能渲染成 KEY_NONE ——
+        // 那是把「不知道」说成「没打过」。复用既有的 KEY_LOADING（与主线程占位同一句话），
+        // 缺键时退化成只留标签行。
+        if (stats == null) {
+            String loading = lookup.apply(KEY_LOADING);
+            return loading.isEmpty()
+                    ? Collections.singletonList(label)
+                    : Collections.unmodifiableList(List.of(label, loading));
+        }
+
+        DuelStats safe = stats;
         // 用 long 判空：DuelStats.total() 是 int 加法，wins+losses 超 Integer.MAX_VALUE
         // 会溢出成负数（脏数据/极端值）。这里不复用 total()，避免把"有战绩"读成"无战绩"。
         long total = (long) safe.wins() + (long) safe.losses();

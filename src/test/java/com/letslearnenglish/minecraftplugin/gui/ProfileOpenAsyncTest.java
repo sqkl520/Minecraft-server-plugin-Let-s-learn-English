@@ -9,6 +9,7 @@ import com.letslearnenglish.minecraftplugin.util.MessageUtil;
 import com.letslearnenglish.minecraftplugin.data.PlayerDataStore;
 import net.milkbowl.vault.economy.Economy;
 import org.bukkit.Bukkit;
+import org.bukkit.Material;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Player;
@@ -60,7 +61,7 @@ import static org.mockito.Mockito.withSettings;
  *
  * <p><b>为什么需要这个类</b>：{@code open()} 原先在主线程同步调三个可能查库的方法
  * （{@code getPlayerStats}、{@code getUnlockedCount}、Vault {@code getBalance}），
- * 只有 {@code getDuelStats} 走异步。从榜单/广场点<b>离线玩家</b>主页时缓存必然 miss
+ * 只有 {@code getDuelStatsWithStatus} 走异步。从榜单/广场点<b>离线玩家</b>主页时缓存必然 miss
  * （{@code PlayerJoinListener:124} 在 quit 时删键），于是主线程要扫
  * {@code word_progress} + 成就表 —— TPS 直接跟着玩家手速走。更糟的是
  * {@code getUnlockedCount} 在 {@code isAchievementsEnabled()} 门之外，模块关着也白查。
@@ -153,7 +154,7 @@ class ProfileOpenAsyncTest {
     class MainThreadDoesNoIo {
 
         @Test
-        @DisplayName("open() 本身不得调用 getPlayerStats / getUnlockedCount / getDuelStats / getDuelWinStreak")
+        @DisplayName("open() 本身不得调用 getPlayerStats / getUnlockedCount / getDuelStatsWithStatus / getDuelWinStreak")
         void openDoesNotHitDatabaseOnMainThread() {
             when(configManager.isDuelEnabled()).thenReturn(true);
             when(configManager.isAchievementsEnabled()).thenReturn(true);
@@ -162,7 +163,7 @@ class ProfileOpenAsyncTest {
             Harness harness = new Harness(true);
 
             try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class);
-                 MockedConstruction<ItemStack> ignored = itemStackMock()) {
+                 MockedConstruction<ItemStack> ignored = itemStackMock(harness.itemMaterials)) {
                 bukkit.when(Bukkit::getScheduler).thenReturn(harness.scheduler);
                 stubCreateAndOpen(bukkit, harness);
                 new ProfileGUI(plugin).open(viewer, TARGET_ID);
@@ -229,7 +230,7 @@ class ProfileOpenAsyncTest {
             Harness harness = new Harness(true);
 
             try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class);
-                 MockedConstruction<ItemStack> ignored = itemStackMock()) {
+                 MockedConstruction<ItemStack> ignored = itemStackMock(harness.itemMaterials)) {
                 bukkit.when(Bukkit::getScheduler).thenReturn(harness.scheduler);
                 stubCreateAndOpen(bukkit, harness);
                 new ProfileGUI(plugin).open(viewer, VIEWER_ID);
@@ -250,7 +251,7 @@ class ProfileOpenAsyncTest {
             Harness harness = new Harness(false);
 
             try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class);
-                 MockedConstruction<ItemStack> ignored = itemStackMock()) {
+                 MockedConstruction<ItemStack> ignored = itemStackMock(harness.itemMaterials)) {
                 bukkit.when(Bukkit::getScheduler).thenReturn(harness.scheduler);
                 stubCreateAndOpen(bukkit, harness);
                 new ProfileGUI(plugin).open(viewer, TARGET_ID);
@@ -285,7 +286,7 @@ class ProfileOpenAsyncTest {
             Harness harness = new Harness(false);
 
             try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class);
-                 MockedConstruction<ItemStack> ignored = itemStackMock()) {
+                 MockedConstruction<ItemStack> ignored = itemStackMock(harness.itemMaterials)) {
                 bukkit.when(Bukkit::getScheduler).thenReturn(harness.scheduler);
                 stubCreateAndOpen(bukkit, harness);
                 new ProfileGUI(plugin).open(viewer, TARGET_ID);
@@ -319,7 +320,7 @@ class ProfileOpenAsyncTest {
             when(viewer.getOpenInventory()).thenReturn(otherView);
 
             try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class);
-                 MockedConstruction<ItemStack> ignored = itemStackMock()) {
+                 MockedConstruction<ItemStack> ignored = itemStackMock(harness.itemMaterials)) {
                 bukkit.when(Bukkit::getScheduler).thenReturn(harness.scheduler);
                 stubCreateAndOpen(bukkit, harness, false /* 不把自己的界面接到 viewer */);
                 // 不得抛异常 —— 断言由「调用正常返回」承担。
@@ -341,7 +342,7 @@ class ProfileOpenAsyncTest {
             Harness harness = new Harness(false);
 
             try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class);
-                 MockedConstruction<ItemStack> ignored = itemStackMock()) {
+                 MockedConstruction<ItemStack> ignored = itemStackMock(harness.itemMaterials)) {
                 stubCreateAndOpen(bukkit, harness);
                 new ProfileGUI(plugin).open(viewer, TARGET_ID);
             }
@@ -364,13 +365,14 @@ class ProfileOpenAsyncTest {
             when(dataStore.getPlayerStats(TARGET_ID)).thenReturn(new PlayerDataStore.PlayerStats());
             DatabaseManager db = mock(DatabaseManager.class);
             when(plugin.getDatabaseManager()).thenReturn(db);
-            when(db.getDuelStats(TARGET_ID)).thenReturn(new DatabaseManager.DuelStats(4, 1));
+            when(db.getDuelStatsWithStatus(TARGET_ID))
+                    .thenReturn(DatabaseManager.DuelStatsRead.present(4, 1));
             when(db.getDuelWinStreak(TARGET_ID)).thenReturn(3);
 
             Harness harness = new Harness(false);
 
             try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class);
-                 MockedConstruction<ItemStack> ignored = itemStackMock()) {
+                 MockedConstruction<ItemStack> ignored = itemStackMock(harness.itemMaterials)) {
                 bukkit.when(Bukkit::getScheduler).thenReturn(harness.scheduler);
                 stubCreateAndOpen(bukkit, harness);
                 new ProfileGUI(plugin).open(viewer, TARGET_ID);
@@ -378,7 +380,48 @@ class ProfileOpenAsyncTest {
 
             // 只断言「问了」：streak 是否显示取决于 i18n 键是否落地（L8 的语义）。
             verify(db, org.mockito.Mockito.times(1)).getDuelWinStreak(TARGET_ID);
-            verify(db, org.mockito.Mockito.times(1)).getDuelStats(TARGET_ID);
+            verify(db, org.mockito.Mockito.times(1)).getDuelStatsWithStatus(TARGET_ID);
+        }
+
+        @Test
+        @DisplayName("决斗读失败（readFailed）：slot 16 停在占位、不查连胜、弹一次整页加载失败提示")
+        void duelReadFailureKeepsPlaceholderAndNotifiesPlayer() {
+            // 三态读的失败方向：DB 层不再把 SQLException 折成 (0,0)，而是回 readFailed。
+            // 本用例钉住回填侧对它的处置 —— 跳过渲染（保留「加载中」）+ 既有的终态提示。
+            // daily.load-failed 这条整页提示在改动前对「决斗读失败」这条路径上从未可达
+            // （因为 DB 层已经折叠成 (0,0)，duel 永不为 null），所以这是它第一次被断言。
+            when(configManager.isDuelEnabled()).thenReturn(true);
+            when(configManager.isAchievementsEnabled()).thenReturn(false);
+            when(plugin.isEnabled()).thenReturn(true);
+            when(dataStore.getPlayerStats(TARGET_ID)).thenReturn(new PlayerDataStore.PlayerStats());
+            DatabaseManager db = mock(DatabaseManager.class);
+            when(plugin.getDatabaseManager()).thenReturn(db);
+            when(db.getDuelStatsWithStatus(TARGET_ID)).thenReturn(DatabaseManager.DuelStatsRead.FAILED);
+            MessageUtil messageUtil = mock(MessageUtil.class);
+            when(messageUtil.getPlayerMessage(any(), anyString(), any(String[].class))).thenReturn("");
+            when(plugin.getMessageUtil()).thenReturn(messageUtil);
+
+            Harness harness = new Harness(false);
+
+            try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class);
+                 MockedConstruction<ItemStack> ignored = itemStackMock(harness.itemMaterials)) {
+                bukkit.when(Bukkit::getScheduler).thenReturn(harness.scheduler);
+                stubCreateAndOpen(bukkit, harness);
+                new ProfileGUI(plugin).open(viewer, TARGET_ID);
+            }
+
+            assertEquals(1, harness.writesTo(DUEL_SLOT),
+                    "决斗读失败时不得回填 —— 应保持主线程那一次「加载中」占位。"
+                            + "写 2 次说明 duel 被判成了非 null（多半是把 readFailed 折成了 (0,0)）");
+            assertEquals(Material.IRON_SWORD, harness.materialOf(DUEL_SLOT),
+                    "占位物品必须是决斗行样式（IRON_SWORD），不是 fillEmpty 的灰玻璃");
+            assertEquals("LOADING_MARK", harness.loreOf(DUEL_SLOT, 0),
+                    "slot 16 的 lore 首行必须是「加载中」占位 —— 不能是「暂无战绩」");
+            // 战绩没读到时不必再付一次 50 行连胜扫描（也少一条重复 WARNING）。
+            verify(db, never()).getDuelWinStreak(any(UUID.class));
+            // 整页终态提示：占位不会自己消失，必须给玩家可重试的说明。
+            verify(messageUtil, times(1))
+                    .getPlayerMessage(any(), eq("daily.load-failed"), any(String[].class));
         }
 
         @Test
@@ -403,7 +446,7 @@ class ProfileOpenAsyncTest {
             when(am.getUnlockedCount(TARGET_ID)).thenThrow(new RuntimeException("boom-ach"));
             DatabaseManager db = mock(DatabaseManager.class);
             when(plugin.getDatabaseManager()).thenReturn(db);
-            when(db.getDuelStats(TARGET_ID)).thenThrow(new RuntimeException("boom-duel"));
+            when(db.getDuelStatsWithStatus(TARGET_ID)).thenThrow(new RuntimeException("boom-duel"));
             // R4-15-EH：三条回填全失败时 ProfileGUI 会提示玩家"数据没取到"而不是显示假 0。
             // 该提示走 MessageUtil，mock 默认返回 null 会在拼接处 NPE，故这里给个空串实现。
             MessageUtil messageUtil = mock(MessageUtil.class);
@@ -413,7 +456,7 @@ class ProfileOpenAsyncTest {
             Harness harness = new Harness(false);
 
             try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class);
-                 MockedConstruction<ItemStack> ignored = itemStackMock()) {
+                 MockedConstruction<ItemStack> ignored = itemStackMock(harness.itemMaterials)) {
                 bukkit.when(Bukkit::getScheduler).thenReturn(harness.scheduler);
                 stubCreateAndOpen(bukkit, harness);
                 new ProfileGUI(plugin).open(viewer, TARGET_ID);
@@ -481,7 +524,7 @@ class ProfileOpenAsyncTest {
             Harness harness = new Harness(false);
 
             try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class);
-                 MockedConstruction<ItemStack> ignored = itemStackMock()) {
+                 MockedConstruction<ItemStack> ignored = itemStackMock(harness.itemMaterials)) {
                 bukkit.when(Bukkit::getScheduler).thenReturn(harness.scheduler);
                 // 金币异步需要在主线程先取 OfflinePlayer（异步线程不碰 Bukkit API）。
                 bukkit.when(() -> Bukkit.getOfflinePlayer(any(UUID.class)))
@@ -540,7 +583,7 @@ class ProfileOpenAsyncTest {
         Harness harness = new Harness(false);
 
         try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class);
-             MockedConstruction<ItemStack> ignored = itemStackMock()) {
+             MockedConstruction<ItemStack> ignored = itemStackMock(harness.itemMaterials)) {
             bukkit.when(Bukkit::getScheduler).thenReturn(harness.scheduler);
             stubCreateAndOpen(bukkit, harness);
             new ProfileGUI(plugin).open(viewer, TARGET_ID);
@@ -588,7 +631,7 @@ class ProfileOpenAsyncTest {
         Harness harness = new Harness(false);
 
         try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class);
-             MockedConstruction<ItemStack> ignored = itemStackMock()) {
+             MockedConstruction<ItemStack> ignored = itemStackMock(harness.itemMaterials)) {
             bukkit.when(Bukkit::getScheduler).thenReturn(harness.scheduler);
             stubCreateAndOpen(bukkit, harness);
             new ProfileGUI(plugin).open(viewer, TARGET_ID);
@@ -629,6 +672,13 @@ class ProfileOpenAsyncTest {
          * （两者在断言层面曾经完全同形），所以同时留下对象本身供 lore 内容断言。
          */
         private final Map<Integer, ItemStack> items = new HashMap<>();
+        /**
+         * 物品 → 构造它时用的 Material。
+         *
+         * <p>「写 1 次」有两种来源：{@code fillEmpty} 垫灰玻璃（模块关闭）与决斗占位
+         * （读失败）。次数相同，只有 Material 不同，所以必须单独记一层。
+         */
+        private final Map<ItemStack, Material> itemMaterials = new IdentityHashMap<>();
         private Inventory inventory;
         private boolean asyncDispatched;
         private boolean asyncRan;
@@ -664,7 +714,7 @@ class ProfileOpenAsyncTest {
          *
          * <p>{@code ItemStack} 是 {@code mockConstruction} 出来的 mock，生产代码
          * {@code createItem} 走的是「getItemMeta() → meta.setLore(...) → setItemMeta(meta)」，
-         * 因此 {@link #itemStackMock()} 给每个 mock ItemStack 配了一个会记录 lore 的
+         * 因此 {@link #itemStackMock(java.util.Map)} 给每个 mock ItemStack 配了一个会记录 lore 的
          * mock ItemMeta（见该方法）；
          */
         private String loreOf(int slot, int index) {
@@ -678,6 +728,17 @@ class ProfileOpenAsyncTest {
             }
             List<String> lore = meta.getLore();
             return (lore != null && index < lore.size()) ? lore.get(index) : null;
+        }
+
+        /**
+         * 该槽位最后一次写入的物品用的是哪个 Material。
+         *
+         * <p>为什么不能只靠写入次数区分两种「写 1 次」：{@code duel.enabled=false} 时 slot 16
+         * 由 {@code fillEmpty} 垫灰玻璃写 1 次，读失败时也写 1 次（占位）——
+         * 两者次数相同，只有 Material 不同（IRON_SWORD vs. 灰玻璃）。
+         */
+        private Material materialOf(int slot) {
+            return itemMaterials.get(items.get(slot));
         }
     }
 
@@ -742,7 +803,8 @@ class ProfileOpenAsyncTest {
      * 首次 {@code getItemMeta()} 惰性创建（让 createItem 的 null 检查通过），
      * {@code setItemMeta(meta)} 把它挂回对应 ItemStack，{@code getLore()} 回放已写入的列表。
      */
-    private static MockedConstruction<ItemStack> itemStackMock() {
+    private static MockedConstruction<ItemStack> itemStackMock(
+            Map<ItemStack, Material> materials) {
         Map<ItemStack, ItemMeta> metas = new IdentityHashMap<>();
         return mockConstruction(ItemStack.class,
                 withSettings().defaultAnswer(invocation -> {
@@ -761,7 +823,9 @@ class ProfileOpenAsyncTest {
                         return null;
                     }
                     return Answers.RETURNS_DEFAULTS.answer(invocation);
-                }));
+                }),
+                (mockItem, ctx) ->
+                        materials.put(mockItem, (Material) ctx.arguments().get(0)));
     }
 
     /** lore 可读的 ItemMeta mock（只实现 createItem 用到的那几个方法）。 */

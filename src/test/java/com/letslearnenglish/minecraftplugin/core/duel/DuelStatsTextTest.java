@@ -210,12 +210,27 @@ class DuelStatsTextTest {
     }
 
     @Test
-    @DisplayName("null stats 不抛异常（防御：DB 契约违约也不该打崩主页）")
-    void nullStatsIsTreatedAsEmpty() {
+    @DisplayName("null stats 渲染「加载中…」而不是「暂无战绩」（未知 != 没打过）")
+    void nullStatsPrintsNoConclusionaryText() {
         List<String> lines = render(null, 0, false);
 
-        assertEquals(2, lines.size());
-        assertEquals("暂无战绩", lines.get(1));
-        assertEquals(0, DuelStatsText.percent(null), "null 的百分比应按 0 处理");
+        assertEquals(2, lines.size(), "标签行 + 未知行");
+        assertEquals("加载中…", lines.get(1),
+                "null = 未知，只能渲染「加载中…」。渲染成「暂无战绩」就是把「不知道」"
+                        + "说成「没打过」——这正是本次要消灭的那条假事实");
+        assertFalse(joined(lines).contains("暂无战绩"),
+                "未知态不得出现任何结论性文案：" + joined(lines));
+        assertEquals(0, DuelStatsText.percent(null),
+                "null 的百分比仍应按 0 处理（纯数值工具，无「断言存在」语义）");
+    }
+
+    @Test
+    @DisplayName("null stats + hideValues：隐私优先，仍只返回标签行（未知态不得泄露）")
+    void nullStatsRespectsHideValues() {
+        List<String> lines = render(null, 0, true);
+
+        assertEquals(1, lines.size(),
+                "隐藏态只能 1 行 —— 未知分支若前置，会把「读失败」这件事泄露给他人视角");
+        assertEquals("决斗战绩", lines.get(0));
     }
 }
