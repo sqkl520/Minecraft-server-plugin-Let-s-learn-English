@@ -309,7 +309,7 @@ Merged messages/zh.yml (v26 -> v28): <保留数> user value(s) kept, <新增数>
 
 | 节点 | 默认 | 用途 |
 |---|:---:|---|
-| `letslearnenglish.admin` | op | `/lea` 全部子命令，以及场景管理页的删除入口 |
+| `letslearnenglish.admin` | op | `/lea` 全部子命令（`report` 除外）、`/le duel cancel` |
 | `letslearnenglish.report` | op | **仅** `/lea report` —— 可单独授予老师/家长代表，而不必给全部管理权限 |
 | `letslearnenglish.ai.reload` | op | **仅**重载 AI 配置（`ai_config.yml` + `ai_scenarios.yml`），可单独授予内容维护者 |
 | `letslearnenglish.scenario.import` | op | 场景导入与个人场景管理页的查看/删除 |

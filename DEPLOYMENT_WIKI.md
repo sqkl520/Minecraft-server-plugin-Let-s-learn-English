@@ -632,7 +632,7 @@ words:
 
 > **不再重载/不再读取的部分**: `achievements.yml`（废弃文件，不参与运行）；`dialogues/*.yml`（幽灵目录，代码零加载点）。
 >
-> **AI 场景热加载**：场景选择 GUI 的「刷新 API 密钥」按钮同样走 `AIChatManager.reload()`，与 `/lea reload` 的 AI 段效果一致。**权限门是 `letslearnenglish.admin`**（R12 起）：该动作重读的是全局 `ai_config.yml` + `ai_scenarios.yml`，与命令侧 `/lea reload` 同量级；R-55m 曾短暂放宽到 `letslearnenglish.scenario.import`，R12 已收回（详见 8.3 节升级提示）。
+> **AI 场景热加载**：场景选择 GUI 的「刷新 API 密钥」按钮同样走 `AIChatManager.reload()`，与 `/lea reload` 的 AI 段效果一致。**权限门是 `letslearnenglish.ai.reload`**（独立节点）：该动作重读的是全局 `ai_config.yml` + `ai_scenarios.yml`，与命令侧 `/lea reload` 的 AI 段同量级，但不含 reset / broadcast / 其他配置管理能力。`admin` 与 `ai.reload` 互不蕴含——只给 `admin` 的运营点不动这个按钮。
 >
 > **赛季/社交/报告等新段**：无独立 reload 钩子，但均为点读式（每次使用时直读 `config.yml`），`/lea reload` 后改动立即生效（如 `season.enabled`、`social.feed.retention-days`、`report.period` 等）。
 
@@ -1430,14 +1430,15 @@ sqlite3 playerdata.db "PRAGMA freelist_count; PRAGMA page_count;"
 
 ### 8.3 权限节点完整列表
 
-> **本表就是全部节点 —— 没有第五条。** 口径：`plugin.yml` 的 `permissions:` 段与
+> **本表就是全部节点 —— 共 4 条，与 `plugin.yml` 的 `permissions:` 段逐行对应。** 口径：`plugin.yml` 的 `permissions:` 段与
 > `grep -rn "hasPermission" src/main/java/` 逐行核对，两侧一一对应（契约由
 > `PermissionContractLintTest` 双向钉死）。任何「声明了但代码不查」或「代码查了但没声明」
 > 都会让该测试变红。
 
 | 权限节点 | 说明 | 默认授予 |
 |----------|------|---------|
-| `letslearnenglish.admin` | 管理功能：`/lea` 全部子命令（`report` 除外）、`/le duel cancel`、场景选择页的「刷新 API 密钥」按钮 | OP (op) |
+| `letslearnenglish.admin` | 管理功能：`/lea` 全部子命令（`report` 除外）、`/le duel cancel` | OP (op) |
+| `letslearnenglish.ai.reload` | 场景选择页的「刷新 API 密钥」按钮（重载 `ai_config.yml` 与场景文件，不含其他管理能力） | OP (op) |
 | `letslearnenglish.scenario.import` | 导入/管理个人场景：`/le load_scenario`、场景选择页「管理我的场景」、个人场景删除 | OP (op) |
 | `letslearnenglish.report` | 生成学习报告：`/lea report`（可单独授予老师/家长代表，不含其他管理能力） | OP (op) |
 
@@ -1467,7 +1468,7 @@ sqlite3 playerdata.db "PRAGMA freelist_count; PRAGMA page_count;"
 # 授予老师：只发报告权限（不含 reset/reload/broadcast/刷新 API 密钥等管理能力）
 /lp user Teacher permission set letslearnenglish.report true
 
-# 授予内容作者：导入/管理个人场景（注意：不含刷新 API 密钥，那需要 admin）
+# 授予内容作者：导入/管理个人场景（注意：不含刷新 API 密钥，那需要 ai.reload）
 /lp user Steve permission set letslearnenglish.scenario.import true
 
 # 授予组

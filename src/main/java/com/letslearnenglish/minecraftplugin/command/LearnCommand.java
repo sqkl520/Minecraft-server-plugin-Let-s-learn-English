@@ -516,8 +516,20 @@ public class LearnCommand implements CommandExecutor, TabCompleter {
      *       本命令输出的六个字段**逐个**都在该集合内，所以整条命令受它约束，
      *       而不是像 PAPI 那样按占位符逐键判。</li>
      * </ol>
-     * 控制台（含 QQ 机器人）与目标**不同**于任何人的视角，但它是管理员/机器人通道，
-     * 刻意**不套**这两道门 —— 否则服主自己都查不了。判定只发生在「执行者是玩家」时。
+     * <p><b>控制台同样受这两道门约束</b>：{@code viewerId} 只在发送者是 {@link Player}
+     * 时才有值，控制台（含 QQ 机器人）恒为 {@code null}，于是 {@code selfView} 恒为
+     * {@code false}；只要目标玩家关了任一开关，控制台读到的也是「已隐藏」。
+     *
+     * <p>这是<b>刻意保留</b>的行为，不是遗漏：隐私开关的语义是「谁能看到我的成绩」，
+     * 不区分看的人是玩家还是机器人通道。想查被隐藏的玩家，只能让玩家自己打开开关。
+     *
+     * <p><b>为什么不在代码里给控制台开后门</b>：一旦加上
+     * {@code sender instanceof Player} 守卫，任何拿到控制台执行权的东西（QQ 机器人、
+     * 其他插件的 dispatchCommand）都能读到玩家明确关掉的成绩 —— 那等于用管理员通道
+     * 绕过隐私开关。管理员真要查，应当走 {@code /lea report}（有独立的权限节点与审计路径），
+     * 而不是把 {@code /le stats} 的隐私门拆掉。
+     *
+     * <p>对外契约见 wiki 的 {@code Commands.md}「隐私」一节；改这里之前先读那一节。
      */
     private void handleTextStatsCommand(CommandSender sender, String[] args) {
         if (args.length < 2) {
