@@ -315,6 +315,10 @@ class AIChatHistoryWriteFailureVisibilityTest {
             List<String> replies = new ArrayList<>();
             ai.chatAsync(player, "hello teacher", (response, error) -> replies.add(response));
 
+            // 先等写库真的落地，再断言日志 —— 否则「没等到 WARNING」可能只是任务还在队列里，
+            // 那种情况下断言通过就是假绿（这个测试存在的意义正是抓「漏打日志」）。
+            assertTrue(awaitWritesSettled(ai),
+                    "assistant 写库任务在 " + WAIT_SECONDS + " 秒内没有落地 —— 请求链卡住了？");
             assertTrue(waitForWarningContaining("assistant"),
                     "assistant 行写失败没有任何 WARNING 喵（这一层是双层异步，最容易被漏掉）。实际日志："
                             + handler.describe());
@@ -325,6 +329,42 @@ class AIChatHistoryWriteFailureVisibilityTest {
 
     // ---------------- helpers ----------------
 
+    /**
+     * 等日志出现的窗口。
+     *
+     * <p>为什么不是 3 秒：assistant 那条的写库链是「HTTP 回调 → 有界队列 → 专属线程池」
+     * 三段排队，实测在空闲机器上正常是 0.8~1.2 秒，但构建机器上其它测试并行跑时
+     * 会被拖到 3 秒以上 —— 同一份代码连跑三次会得到「过、过、挂」。3 秒卡在这个尾部，
+     * 于是测试的通过与否取决于当时机器忙不忙，而不是代码对不对。
+     *
+     * <p>放宽到 15 秒只影响失败时的耗时（真正漏掉 WARNING 时仍会失败，只是多等一会儿），
+     * 不影响判定正确性：漏日志是永久状态，等多久都不会等到。
+     */
+    private static final int WAIT_SECONDS = 15;
+
+    /**
+     * 等专属执行器排空（写库任务全部落地）。
+     *
+     * <p>用于「先确认真的写过了，再断言日志」——否则「没有 WARNING」可能只是
+     * 写库还没发生，那种情况下断言通过就是假绿。
+     *
+     * @return true = 在窗口内排空
+     */
+    private boolean awaitWritesSettled(AIChatManager ai) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
+        while (System.nanoTime() < deadline) {
+            if (ai.aiExecutor().pending() == 0) {
+                // 队列空不代表最后一条任务的日志已经写完，再给一点收尾时间。
+                Thread.sleep(50);
+                if (ai.aiExecutor().pending() == 0) {
+                    return true;
+                }
+            }
+            Thread.sleep(10);
+        }
+        return false;
+    }
+
     private boolean waitForWarning() throws InterruptedException {
         return waitFor(true);
     }
@@ -334,7 +374,7 @@ class AIChatHistoryWriteFailureVisibilityTest {
     }
 
     private boolean waitForWarningContaining(String token) throws InterruptedException {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
         while (System.nanoTime() < deadline) {
             synchronized (handler) {
                 for (LogRecord r : handler.records) {
@@ -350,7 +390,7 @@ class AIChatHistoryWriteFailureVisibilityTest {
     }
 
     private boolean waitFor(boolean anyWarning) throws InterruptedException {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
         while (System.nanoTime() < deadline) {
             synchronized (handler) {
                 for (LogRecord r : handler.records) {

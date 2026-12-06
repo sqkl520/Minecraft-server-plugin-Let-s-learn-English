@@ -53,7 +53,7 @@ permissions:
     description: "Allows reloading the AI API key and scenario file (GUI button + AI config only)"
     default: op
   letslearnenglish.scenario.import:
-    description: "Allows importing shared AI scenario codes as personal scenarios"
+    description: "Allows importing shared AI scenario codes and managing personal scenarios (view / delete)"
     default: op
   letslearnenglish.report:
     description: "Allows generating student learning reports (/lea report)"
