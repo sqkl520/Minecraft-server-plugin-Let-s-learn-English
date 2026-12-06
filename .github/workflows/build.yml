@@ -43,7 +43,7 @@ jobs:
         with:
           node-version: '22'
 
-      # verify = compile + test(surefire) + package(jar+shade) + jacoco:check(行覆盖 >= 1%)。
+      # verify = compile + test(surefire) + package(jar+shade) + jacoco:check(行覆盖 >= 50%)。
       # 故意不加 -DskipTests：pom 里 jacoco:check 绑在 verify，跳过测试会同时废掉覆盖门。
       - name: Maven verify (tests + jar + jacoco gate)
         run: mvn -B verify
@@ -71,13 +71,36 @@ jobs:
             echo "::endgroup::"
           done
 
-      # 建议级：释义撞车扫描【暂不设为硬门禁】。
-      # check-word-collisions.js 确实会 exit 1（hard 撞车）/2（读失败），但当前仓库
-      # 存量就有 16 对 HARD（beginner 2 / intermediate 8 / advanced 6），一旦设为硬门禁
-      # 会让 CI 从第一天起永久飘红，门禁随即被无视。先以 continue-on-error 收集报告，
-      # 待内容批次把这 16 对冲干净后，删掉 continue-on-error 即可升级为硬门禁。
-      # R-P2-4：额外写一条 ::warning:: 注解 —— 否则 continue-on-error 只会在 UI 上留
-      # 一个黄色对勾，等于"永不变红的债务"，没人会注意到 16 对硬撞车还在。
+      # 建议级：释义撞车扫描【永久保持 advisory，不是"等债务清零后再升级为硬门禁"】。
+      # check-word-collisions.js 确实会 exit 1（hard 撞车）/2（读失败），但档内 hard 撞车
+      # 只剩 3 对、全部在 beginner.yml（intermediate / advanced 各 0）。这 3 对不是同一种
+      # 情况，要分开说，别把它们笼统写成"都消不掉"：
+      #   ① they / them：中文"他们"主宾格同形，固有歧义，消不掉。
+      #   ② we / us：中文"我们"主宾格同形，固有歧义，消不掉。
+      #   ③ said / say：**可修**。它撞车只是因为 said 的释义写成"说（say 的过去式）"，括号
+      #      注解被 normalizeDefinition() 剔除后与 say 的"说"相等；而中文对过去时本来就有
+      #      自然的独立表达。实测把 said 的 chinese 改成"说了"，扫描从
+      #      `39 (hard=3, soft=36)` 变成 `38 (hard=2, soft=36)`，且没有引入任何新撞车。
+      #      但 chinese 就是 spelling 模式的题面（messages/zh.yml 的
+      #      `answer-prompt: 请拼写: {chinese}`），改它属于词库内容改动，要单独决定，
+      #      本次不动。
+      # ①② 的"加括号注解区分主宾格"这条路已经试过、而且无效：词库现在就是 them
+      # "他们（宾格：作动词或介词的宾语）"、us "我们（宾格）"，但 normalizeDefinition() 在
+      # 比较前会把中英文括号连同内容整体剔除，"他们（宾格…）"和"他们（主格）"归一化后都是
+      # "他们"、仍然相等，注解等于没加。所以这两对的撞车真的消不掉。
+      # 口径依据见 src/test/java/com/letslearnenglish/minecraftplugin/core/word/
+      # WordBankContentTest.java 里 DefinitionUniqueness.noTwoWordsInSameTierShareTheSame
+      # ChineseText 的注释：那里明确把"归一化撞车"（choice 干扰项剔除用的口径，会把
+      # "他们（宾格）"与"他们"判成撞车）与"题面不可区分"（spelling 模式玩家看到的是
+      # chinese 原文，这两条他看得出差别）分成两个问题，并说明前者不用于判定题面歧义。
+      # 代码侧处理已完备：AnswerChecker.buildChoiceOptions() 把 hard 撞车候选从正常干扰项
+      # 池里剔除、只在候选耗尽时才降级为兜底池，因此不会产生双正确选项，代价仅是这 3 个词
+      # 各自少一个潜在干扰项。soft 撞车（36 对，多是 delicate / fragile 这类真实近义关系）
+      # 本就不计入退出码。
+      # 门禁定位因此是：至少 ①② 两对永远修不掉，一旦设为硬门禁，CI 会从第一天起永久飘红，
+      # 门禁随即被无视，故永久以 continue-on-error 收集报告。R-P2-4：额外写一条
+      # ::warning:: 注解 —— 否则 continue-on-error 只会在 UI 上留一个黄色对勾，没人会
+      # 注意到扫描仍然有问题。
       - name: Scan word-bank definition collisions (advisory)
         continue-on-error: true
         run: |
@@ -85,7 +108,7 @@ jobs:
           node scripts/check-word-collisions.js
           status=$?
           if [ $status -ne 0 ]; then
-            echo "::warning::Word-bank collision scan reported issues (exit $status). Known debt: 16 HARD pairs; this step is advisory until they are cleaned up."
+            echo "::warning::Word-bank collision scan reported issues (exit $status). Expected: 3 HARD pairs, all in beginner.yml (they/them, we/us, said/say). Of these only they/them and we/us are inherent ambiguity of Chinese definitions and can never go away; said/say is fixable by rewording its chinese (that is a word-bank content change, not done here), but at least the first two are permanent, so this step stays advisory permanently."
           fi
           exit 0
 
