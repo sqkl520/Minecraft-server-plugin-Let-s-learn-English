@@ -304,8 +304,11 @@ Merged messages/zh.yml (v26 -> v28): <保留数> user value(s) kept, <新增数>
 `/le profile`、`/le wrong`、`/le checkin`、`/le duel`、`/le history`、`/le season` 等
 由 `config.yml` 的**模块开关**控制，不看权限。
 
-**唯一例外是场景导入** —— `/le load_scenario` 与个人场景管理页需要 `letslearnenglish.scenario.import`，
-因为它们会把外部内容写进服主的场景列表，需要与普通玩法区分授权。
+**玩家侧有三处权限门**，其余玩家命令不看权限：`/le load_scenario` 与个人场景管理页需要
+`letslearnenglish.scenario.import`（它们会把外部内容写进服主的场景列表，需要与普通玩法区分授权）；
+`/le duel cancel <玩家名>` 需要 `letslearnenglish.admin`（管理员强制解散通道）；场景选择页的
+「刷新 API 密钥」按钮需要 `letslearnenglish.ai.reload`——它重读的是全局 `ai_config.yml`，
+属于管理级动作，因此**只对有该节点的玩家渲染**，普通玩家根本看不到这个按钮。
 
 | 节点 | 默认 | 用途 |
 |---|:---:|---|

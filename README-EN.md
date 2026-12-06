@@ -320,13 +320,17 @@ The plugin registers exactly **4** permission nodes, all defaulting to OP.
 `/le profile`, `/le wrong`, `/le checkin`, `/le duel`, `/le history`, `/le season` and friends are
 gated by **module switches** in `config.yml`, not by permissions.
 
-**The one exception is scenario import** — `/le load_scenario` and the personal-scenario GUI need
-`letslearnenglish.scenario.import`, because they write external content into the server's scenario
-list and deserve separate authorization from ordinary play.
+**Player-side access has three permission gates**; every other player command is ungated.
+`/le load_scenario` and the personal-scenario GUI need `letslearnenglish.scenario.import`, because
+they write external content into the server's scenario list and deserve separate authorization from
+ordinary play; `/le duel cancel <player>` needs `letslearnenglish.admin`, being the admin
+force-dismiss channel; and the scenario page's "reload AI config" button needs
+`letslearnenglish.ai.reload`, because it rereads the global `ai_config.yml` — an admin-level action,
+so the button is **only rendered for players holding that node** and ordinary players never see it.
 
 | Node | Default | Purpose |
 |---|:---:|---|
-| `letslearnenglish.admin` | op | All `/lea` subcommands plus the scenario GUI's delete action |
+| `letslearnenglish.admin` | op | All `/lea` subcommands (except `report`), plus `/le duel cancel` |
 | `letslearnenglish.report` | op | **Only** `/lea report` — grant teachers/parent reps report access without full admin |
 | `letslearnenglish.ai.reload` | op | **Only** reload AI config (`ai_config.yml` + `ai_scenarios.yml`), for content maintainers |
 | `letslearnenglish.scenario.import` | op | Scenario import and personal-scenario GUI view/delete |

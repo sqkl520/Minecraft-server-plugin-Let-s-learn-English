@@ -1344,12 +1344,12 @@ sqlite3 playerdata.db "PRAGMA freelist_count; PRAGMA page_count;"
 | `/le wrong` | 查看错题本（答错 3+ 次的困难单词） | 无（`word-system.enabled`） |
 | `/le dialogue` | 打开 AI 情景对话场景选择菜单 | 无（`ai-chat.enabled` + AI 可用性） |
 | `/le dialogue <场景名>` | 直接开始指定场景对话（再次执行可退出当前对话） | 无（`ai-chat.enabled`） |
-| `/le history` | 查看 AI 对话历史（详情页含会话小结与 AI 点评） | 无（模块开关） |
+| `/le history` | 查看 AI 对话历史（详情页含会话小结与 AI 点评） | 无权限门（`ai-chat.enabled` 只管对话入口，不管历史查看） |
 | `/le save_scenario <名称>` | 将当前对话场景导出为分享码 | 无（仅导出自己的对话） |
 | `/le load_scenario <编码>` | 导入分享的场景码（保存为个人场景） | **`letslearnenglish.scenario.import`** |
 | `/le progress` | 查看个人主页 | 无（模块开关） |
 | `/le profile` | 查看自己的个人主页 | 无（模块开关） |
-| `/le profile <玩家名>` | 查看指定玩家的个人主页（隐身玩家会被拒绝） | 无权限门；走目标玩家的 `showInSquare` 隐私开关 |
+| `/le profile <玩家名>` | 查看指定玩家的个人主页（仅在线玩家；隐身玩家会被拒绝）。离线玩家请用 `/le stats <玩家名>` | 无权限门；走目标玩家的 `showInSquare` 隐私开关 |
 | `/le stats` | 查看学习统计（同个人主页） | 无（模块开关） |
 | `/le leaderboard` | 查看排行榜（金币/单词/连击/赛季榜） | 无（`progress-system.enabled` + `leaderboard.enabled`） |
 | `/le challenge` | 查看今日挑战进度（全部完成后重开庆祝页） | 无（`daily-challenges.enabled`） |
@@ -1405,6 +1405,7 @@ sqlite3 playerdata.db "PRAGMA freelist_count; PRAGMA page_count;"
 | `/lea export` | 导出在线玩家学习数据为 CSV 文件（落 exports/ 目录） | `letslearnenglish.admin` |
 | `/lea reset <玩家名>` | 重置指定玩家的学习数据（两段式确认：首执行提示，再执行 `/lea reset <玩家名> confirm` 生效） | `letslearnenglish.admin` |
 | `/lea info` | 查看插件版本和运行状态信息 | `letslearnenglish.admin` |
+| `/lea diagnose [save]` | 自检：打印实际生效的开关与运行时状态（`save` 另存 `exports/diagnose-<时间戳>.txt`） | `letslearnenglish.admin` |
 | `/lea exportwordbank <难度>` | 导出词库为 YAML 文件（落 `exports/`） | `letslearnenglish.admin` |
 | `/lea importwordbank <文件名.yml>` | 从 `exports/` 导入词库 YAML（含校验与去重） | `letslearnenglish.admin` |
 | `/lea broadcast <消息>` | 通过代理向所有子服广播（需 Velocity / BungeeCord） | `letslearnenglish.admin` |
