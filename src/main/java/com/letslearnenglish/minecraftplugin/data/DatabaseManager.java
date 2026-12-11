@@ -80,6 +80,38 @@ public class DatabaseManager {
     /** EH-01：关库闩。shutdown() 后置 true，getConnection() 不再自愈复活连接。 */
     private volatile boolean shuttingDown = false;
 
+    // ------------------------------------------------------------------
+    //  决斗写侧幂等化：recordDuelResult 的有界重试面
+    //  （缺陷：写失败只记 WARNING，一次失败 = 永久丢一场胜场，且无返回值不可判）
+    // ------------------------------------------------------------------
+
+    /** 同轮写入重试总次数（含首次尝试）——只在异步线程使用，见 {@link #recordDuelResult}。 */
+    static final int DUEL_WRITE_MAX_ATTEMPTS = 3;
+    /** 同轮重试的退避毫秒（索引 0 = 第 1 次重试前；末项复用）；睡眠严格在 connectionLock 外。 */
+    private static final long[] DUEL_WRITE_RETRY_BACKOFF_MILLIS = {50L, 200L};
+
+    /**
+     * 决斗写侧幂等化的<b>总闸</b>：{@code true} = 唯一索引 {@code uq_duel_duel_uid} 已确保存在，
+     * {@code recordDuelResult} 用冲突定向写入（同 {@code duel_uid} 的重复写被物理吞掉）；
+     * {@code false} = 退化模式，写入退化为普通 INSERT（无重试去重）。
+     *
+     * <p><b>为什么两种退化都要写明</b>（设计评审修正：不是「MySQL 不受该标志影响」）：
+     * <ul>
+     *   <li>SQLite：没有该唯一索引时 {@code ON CONFLICT(duel_uid)} 会直接 prepare 失败
+     *       （"no such conflict target"），所以必须回退普通 INSERT —— 代价是 3 次重试
+     *       窗口内的瞬时故障可能产生<b>重复行</b>（重复的胜场记录，非丢数据）。</li>
+     *   <li>MySQL：没有唯一索引时 {@code ON DUPLICATE KEY UPDATE id = id} 不再有冲突目标，
+     *       退化为普通 INSERT —— 同样是重试窗口可能重复行。</li>
+     * </ul>
+     * 两种退化的共同根因都是「唯一索引没建起来」，启动时
+     * {@code createUniqueIndexIfMissing} 的 WARNING 可见；退化窗口内的行为是
+     * 「可能多记」而不是「静默丢」—— 宁可虚增可见，不可静默丢失。
+     *
+     * <p><b>为什么是 volatile</b>：与 {@link #isSQLite} 同式 —— 写侧仅在
+     * {@link #initialize()} 的锁内一次，读侧（写路径每次进入）在锁外。
+     */
+    private volatile boolean duelStatsIdempotent = false;
+
     /**
      * R12d-F7：本次启动是否<b>刚刚</b>给 {@code seasons} 补上 {@code ledger_pending} 列
      * （即第一个跑到含该列 schema 的版本）。只有这种老库升级场景才需要对「升级前就已
@@ -762,7 +794,7 @@ public class DatabaseManager {
         // 双后端 DDL 分支：SQLite INTEGER PRIMARY KEY AUTOINCREMENT /
         // MySQL BIGINT AUTO_INCREMENT PRIMARY KEY（同 word_progress 等表的 isSQLite 分支写法）。
         // duel_date 存 yyyy-MM-dd 字符串（与 daily_word_reward_claims 的 DATE 列不同：
-        // 本表由 recordDuelResult 用 LocalDate.now() 显式写入，字符串在两后端可精确比较）。
+        // 本表由 recordDuelResult 用结算时刻快照传入的日期字符串显式写入，字符串在两后端可精确比较）。
         executeUpdate(
                 "CREATE TABLE IF NOT EXISTS " + tablePrefix + "duel_stats (" +
                         "  id " + (isSQLite()
@@ -773,7 +805,11 @@ public class DatabaseManager {
                         "  winner_score INT NOT NULL," +
                         "  loser_score INT NOT NULL," +
                         "  duel_date VARCHAR(10) NOT NULL," +
-                        "  created_at BIGINT NOT NULL" +
+                        "  created_at BIGINT NOT NULL," +
+                        // 幂等键：结算时刻由调用方生成的 UUID，重试写入用同一键命中唯一索引即被吞（写侧幂等化）。
+                        // 可空、无默认值：存量行为 NULL；UNIQUE 索引在 SQLite/MySQL 均允许多个 NULL，
+                        // 所以「无键的历史行」与「新键的一行」互不干扰。
+                        "  duel_uid VARCHAR(36)" +
                         ")"
         );
         // 赢/输两侧各一条 (uuid, duel_date) 复合索引 —— 供"我的战绩/胜率/连胜"
@@ -785,6 +821,18 @@ public class DatabaseManager {
                 "duel_stats(loser_uuid, duel_date)");
         createIndexIfMissing("idx_duel_created",
                 "duel_stats(created_at)");
+
+        // 写侧幂等化（决斗胜场静默丢缺陷）：存量库没有 duel_uid 列，先补列再建唯一索引，
+        // 顺序不能反 —— 唯一索引的目标列必须先存在。addColumnIfMissing 兼容两后端
+        // （SQLite 没有ALTER TABLE ADD COLUMN IF NOT EXISTS；MySQL 8.0 之前也没有）。
+        boolean ensured = addColumnIfMissing(tablePrefix + "duel_stats", "duel_uid", "VARCHAR(36)");
+        if (ensured) {
+            plugin.getLogger().info("Added duel_stats.duel_uid column for write-side idempotency");
+        }
+        // 唯一索引是幂等写入的物理前提： duelStatsIdempotent=false 时 recordDuelResult
+        // 退化为普通 INSERT（无重试去重，见该字段的注释）。
+        this.duelStatsIdempotent = createUniqueIndexIfMissing(
+                "uq_duel_duel_uid", "duel_stats(duel_uid)");
 
         executeUpdate(
                 "CREATE TABLE IF NOT EXISTS " + tablePrefix + "ai_chat_history (" +
@@ -1159,6 +1207,78 @@ public class DatabaseManager {
             }
         } catch (SQLException e) {
             plugin.getLogger().fine("Index " + fullIndex + " skipped: " + e.getMessage());
+        }
+    }
+
+    /**
+     * 幂等建<b>唯一</b>索引 —— 与 {@link #createIndexIfMissing} 同构，仅两处不同：
+     * SQL 用 {@code CREATE UNIQUE INDEX}；失败语义更重 —— 本索引是决斗写侧幂等化的
+     * <b>物理前提</b>（{@code duel_stats.duel_uid} 的冲突定向写入全靠它），建不起来时
+     * {@link #duelStatsIdempotent} 会翻成 {@code false}，写入退化为普通 INSERT
+     * （重试窗口可能重复行）。所以除「并发建索引的 TOCTOU 冲突」按已确保口径吞掉外，
+     * 其余真实异常必须 WARNING（不是 fine）—— 那是唯一能把「为什么退化」摆到管理员眼前的信号。
+     *
+     * <p>TOCTOU 口径比 {@link #addColumnIfMissing} 收窄：只认「索引名已存在」的固定措辞
+     * （{@code duplicate key name} / {@code already exists}）。两个节点同时启动、或同节点
+     * 重复初始化时，双方都可能先查「不存在」再建，后建方收到这类消息，此时索引
+     * <b>已经存在</b>，按成功处理。MySQL 的 "Duplicate entry"（建索引撞存量重复数据，
+     * error 1062）是<b>真实失败</b>，必须走下面的 WARNING 分支返回 false ——
+     * 它与「撞索引名」都含 duplicate 字样，裸 contains("duplicate") 会把两者混为一谈
+     * （addColumnIfMissing 无此混淆：ALTER TABLE ADD COLUMN 不会产生 Duplicate entry）。
+     *
+     * @param indexName 索引名（不含表前缀，方法内部拼）
+     * @param target    形如 {@code "table(col)"} 的目标（表名不含前缀）
+     * @return {@code true} = 唯一索引已确保存在；{@code false} = 建失败（调用方应降级语义）
+     */
+    private boolean createUniqueIndexIfMissing(String indexName, String target) {
+        String fullIndex = tablePrefix + indexName;
+        int paren = target.indexOf('(');
+        String tablePart = tablePrefix + target.substring(0, paren);
+        String columnsPart = target.substring(paren);
+        try {
+            if (isSQLite()) {
+                executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS " + fullIndex
+                        + " ON " + tablePart + columnsPart);
+                return true;
+            }
+            // MySQL：information_schema 查重（当前库内），范式同 createIndexIfMissing。
+            synchronized (connectionLock) {
+                String checkSql = "SELECT COUNT(*) FROM information_schema.statistics "
+                        + "WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?";
+                try (java.sql.PreparedStatement stmt = getConnection().prepareStatement(checkSql)) {
+                    stmt.setString(1, tablePart);
+                    stmt.setString(2, fullIndex);
+                    try (java.sql.ResultSet rs = stmt.executeQuery()) {
+                        if (rs.next() && rs.getInt(1) > 0) {
+                            return true; // 已存在
+                        }
+                    }
+                }
+                try (java.sql.PreparedStatement stmt = getConnection()
+                        .prepareStatement("CREATE UNIQUE INDEX " + fullIndex + " ON " + tablePart + columnsPart)) {
+                    stmt.executeUpdate();
+                }
+                return true;
+            }
+        } catch (SQLException e) {
+            // 并发建索引的 TOCTOU 冲突：索引已存在，按「已确保」处理。
+            // 口径必须收窄到「索引名已存在」的固定措辞：MySQL 撞索引名报 error 1061
+            // "Duplicate key name '...'"（撞表名才是 1050 的 "already exists"）。
+            // 绝不能用裸 contains("duplicate") —— MySQL 对「索引目标列已有重复数据」的
+            // 建索引失败报 error 1062 "Duplicate entry '...' for key '...'"，同样含
+            // duplicate，但那是真实失败（存量数据撞唯一性，须先人工清理重复行）：
+            // 误判成 TOCTOU 会把 duelStatsIdempotent 翻成 true 而索引并不存在，
+            // 且下面的退化 WARNING 从此被吞，「为什么退化」对管理员永久静默。
+            String message = e.getMessage() == null ? "" : e.getMessage().toLowerCase();
+            if (message.contains("duplicate key name") || message.contains("already exists")) {
+                return true;
+            }
+            // 其余是真实失败：幂等写入的物理前提没了，必须让人看见。
+            plugin.getLogger().log(Level.WARNING,
+                    "Failed to create unique index " + fullIndex
+                            + " — duel result writes degrade to plain INSERT (retry may duplicate rows)",
+                    e);
+            return false;
         }
     }
 
@@ -2608,39 +2728,133 @@ public class DatabaseManager {
     }
 
     /**
-     * R10：落一场决斗战绩（追加写，一场一行）。
+     * R10 + 写侧幂等化：落一场决斗战绩（追加写，一场一行），返回值可判成败。
      *
-     * <p>静默降级：SQLException 只记 WARNING（写失败最坏后果 = 少一条历史战绩，
-     * 玩家当场看到的胜负播报/成就/奖励均已先行完成，绝不因落库失败打断结算）。
+     * <p><b>幂等键</b>：{@code duelUid} 由调用方在结算时刻生成（见 DuelManager），同一把键
+     * 重复写入会被唯一索引 {@code uq_duel_duel_uid} 物理吞掉（冲突定向写入 = 0 行受影响，
+     * 仍回 {@code true}）—— 这消掉了「瞬时故障 + 重试 → 同一场胜场记两行」的虚增面。
      *
-     * <p>线程契约：同步阻塞在调用线程；{@code DuelManager.endDuel} 在主线程结算，
-     * 因此调用方必须自带异步派发（见 DuelManager 的 runAsync 帮助方法），
-     * 与 {@code AchievementManager.checkHelpAchievement} 的"主线程调用方 + 内部
-     * 异步派发"纪律同源。
+     * <p><b>时间快照契约</b>：{@code duelDate} / {@code createdAt} 由调用方在<b>结算时刻</b>
+     * 拍好快照传入；本方法与重试<b>绝不重新采样</b> {@code LocalDate.now()} /
+     * {@code System.currentTimeMillis()} —— 否则 3 次重试跨过午夜或跨秒时，
+     * {@code duel_date} 会按重试时刻分桶，且 {@link #getDuelWinStreak} 的「最近一场」
+     * 排序会因 created_at 漂移而错乱。
      *
-     * @param winner     胜者 UUID
-     * @param loser      败者 UUID
+     * <p><b>重试</b>：瞬时 {@code SQLException}（连接闪断、库忙）按
+     * {@code DUEL_WRITE_MAX_ATTEMPTS} 次有界重试，退避 {@code DUEL_WRITE_RETRY_BACKOFF_MILLIS}
+     * （范式照 {@code SeasonManager.releaseWithRetry}：退避睡眠严格在 {@code connectionLock}
+     * <b>外</b>，不占锁空转；关服窗口读 {@code shuttingDown} 直接放弃，不空转烧完剩余次数）。
+     * 每次失败记一条带 attempt=i/N 的 WARNING（含异常栈），重试耗尽回 {@code false} ——
+     * 调用方据此补一条终态 WARNING，失败全程可观测，「静默丢」被结构性消灭。
+     *
+     * <p><b>返回值语义</b>：{@code true} = 已落库（含幂等键命中被吞的情况）；
+     * {@code false} = 3 次全败、或重试期间关库、或被中断。决不抛异常到调用方。
+     *
+     * <p><b>线程契约</b>：同步阻塞在调用线程（含退避睡眠，最多约 250ms）；
+     * {@code DuelManager.endDuel} 在主线程结算，因此调用方必须自带异步派发
+     * （见 DuelManager 的 runAsync 帮助方法），与
+     * {@code AchievementManager.checkHelpAchievement} 的"主线程调用方 + 内部异步派发"纪律同源。
+     *
+     * @param duelUid     幂等键（结算时刻生成的 UUID；同一键重复写不产生第二行）
+     * @param winner      胜者 UUID
+     * @param loser       败者 UUID
      * @param winnerScore 胜者得分（正常路径恒等于 {@code DuelRoom.WIN_SCORE}）
      * @param loserScore  败者得分
+     * @param duelDate    结算时刻快照的日期（yyyy-MM-dd 字符串），重试不重采样
+     * @param createdAt   结算时刻快照的毫秒时间戳，重试不重采样
+     * @return {@code true} = 已落库；{@code false} = 重试耗尽 / 关库 / 中断（终态 WARNING 由调用方补）
      */
-    public void recordDuelResult(UUID winner, UUID loser, int winnerScore, int loserScore) {
-        String sql = "INSERT INTO " + tablePrefix
-                + "duel_stats (winner_uuid, loser_uuid, winner_score, loser_score,"
-                + " duel_date, created_at) VALUES (?, ?, ?, ?, ?, ?)";
-        synchronized (connectionLock) {
-            try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
-                stmt.setString(1, winner.toString());
-                stmt.setString(2, loser.toString());
-                stmt.setInt(3, winnerScore);
-                stmt.setInt(4, loserScore);
-                // duel_date 与全仓既有日期口径一致（LocalDate.now() → yyyy-MM-dd）
-                stmt.setString(5, LocalDate.now().toString());
-                stmt.setLong(6, System.currentTimeMillis());
-                stmt.executeUpdate();
+    public boolean recordDuelResult(UUID duelUid, UUID winner, UUID loser,
+                                    int winnerScore, int loserScore,
+                                    String duelDate, long createdAt) {
+        for (int attempt = 1; attempt <= DUEL_WRITE_MAX_ATTEMPTS; attempt++) {
+            try {
+                recordDuelResultOnce(duelUid, winner, loser, winnerScore, loserScore,
+                        duelDate, createdAt);
+                return true;
             } catch (SQLException e) {
                 plugin.getLogger().log(Level.WARNING,
-                        "Failed to record duel result winner=" + winner
-                                + " loser=" + loser, e);
+                        "Failed to record duel result (attempt " + attempt + "/"
+                                + DUEL_WRITE_MAX_ATTEMPTS + ") duelUid=" + duelUid
+                                + " winner=" + winner + " loser=" + loser, e);
+            }
+            // 已到末次尝试则不再睡、不再看关服标志，直接落回 false。
+            if (attempt >= DUEL_WRITE_MAX_ATTEMPTS) {
+                break;
+            }
+            if (shuttingDown) {
+                // 关服窗口：连接已判死或正在判死，继续重试只会空转烧时间。
+                // 首次尝试前不检查本标志（见 T7）：首手失败必须留第一手 WARNING。
+                return false;
+            }
+            // 退避睡眠在锁外：不占 connectionLock 空转（范式照 SeasonManager.releaseWithRetry）。
+            try {
+                Thread.sleep(DUEL_WRITE_RETRY_BACKOFF_MILLIS[
+                        Math.min(attempt - 1, DUEL_WRITE_RETRY_BACKOFF_MILLIS.length - 1)]);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 单次写入尝试：锁内取连接、绑参、执行，任何 {@code SQLException} 原样上抛
+     * （重试节拍、日志与退避全部由外层 {@link #recordDuelResult} 统一调度，本层无 catch 无睡眠）。
+     *
+     * <p><b>方言分裂</b>：仅按 {@link #duelStatsIdempotent} 分裂，不混入 isSQLite 判断 ——
+     * 决定 SQL 形态的唯一变量是「唯一索引是否在」：
+     * <ul>
+     *   <li>幂等（默认）：冲突定向写入。SQLite 用 {@code ON CONFLICT(duel_uid) DO NOTHING}；
+     *       MySQL 用 {@code ON DUPLICATE KEY UPDATE id = id}（惰性赋值，行不变）。
+     *       两侧都<b>刻意不检查 rows-affected</b>：同键重写 0 行是幂等语义内的「成功」，
+     *       口径同 {@code markDailyWordRewardClaimed}。</li>
+     *   <li>退化（唯一索引缺失）：普通 INSERT。SQLite 侧尤其不能用
+     *       {@code ON CONFLICT(duel_uid)} —— 没有该唯一索引时 prepare 直接失败
+     *       （"no such conflict target"）；MySQL 侧 {@code ON DUPLICATE KEY UPDATE} 在
+     *       无唯一索引时也静默退化为普通 INSERT。退化代价 = 重试窗口可能重复行
+     *       （见 {@link #duelStatsIdempotent} 注释）。</li>
+     * </ul>
+     * 不用 {@code INSERT OR IGNORE}：那会把 NOT NULL / CHECK 违例也一并吞掉，
+     * 把「真的写坏了」伪装成「幂等命中」（仓内 {@code daily_word_reward_claims} 等既有
+     * OR IGNORE 用法是历史路径，不在本方法口径内）。
+     */
+    private void recordDuelResultOnce(UUID duelUid, UUID winner, UUID loser,
+                                      int winnerScore, int loserScore,
+                                      String duelDate, long createdAt) throws SQLException {
+        String sql;
+        if (duelStatsIdempotent) {
+            // 冲突定向写入：duel_uid 冲突 = 同一场的重复写，0 行受影响即成功。
+            if (isSQLite()) {
+                sql = "INSERT INTO " + tablePrefix
+                        + "duel_stats (duel_uid, winner_uuid, loser_uuid, winner_score,"
+                        + " loser_score, duel_date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+                        + " ON CONFLICT(duel_uid) DO NOTHING";
+            } else {
+                sql = "INSERT INTO " + tablePrefix
+                        + "duel_stats (duel_uid, winner_uuid, loser_uuid, winner_score,"
+                        + " loser_score, duel_date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+                        + " ON DUPLICATE KEY UPDATE id = id";
+            }
+        } else {
+            // 退化：唯一索引没建起来（启动 WARNING 可见），普通 INSERT 保住写入本身，
+            // 重试窗口的瞬时故障可能产生重复行 —— 宁可虚增可见，不可静默丢失。
+            sql = "INSERT INTO " + tablePrefix
+                    + "duel_stats (duel_uid, winner_uuid, loser_uuid, winner_score,"
+                    + " loser_score, duel_date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)";
+        }
+        synchronized (connectionLock) {
+            try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
+                stmt.setString(1, duelUid.toString());
+                stmt.setString(2, winner.toString());
+                stmt.setString(3, loser.toString());
+                stmt.setInt(4, winnerScore);
+                stmt.setInt(5, loserScore);
+                // 结算时刻快照：这里绝不重新采样 now() —— 见外层方法的时间快照契约。
+                stmt.setString(6, duelDate);
+                stmt.setLong(7, createdAt);
+                stmt.executeUpdate();
             }
         }
     }

@@ -179,8 +179,9 @@ CREATE TABLE IF NOT EXISTS {prefix}duel_stats (
     loser_uuid VARCHAR(36) NOT NULL,
     winner_score INT NOT NULL,            -- 正常路径恒为 DuelRoom.WIN_SCORE（5）
     loser_score INT NOT NULL,
-    duel_date VARCHAR(10) NOT NULL,       -- yyyy-MM-dd（LocalDate.now() 写入）
-    created_at BIGINT NOT NULL            -- epoch 毫秒（排序/保留期阈值键）
+    duel_date VARCHAR(10) NOT NULL,       -- yyyy-MM-dd（结算时刻快照写入，重试不重采样）
+    created_at BIGINT NOT NULL,           -- epoch 毫秒（排序/保留期阈值键，结算时刻快照）
+    duel_uid VARCHAR(36)                  -- 写侧幂等键：结算时生成的 UUID，UNIQUE 索引兜重试不重复行；存量行 NULL
 );
 
 -- 战纪/胜率/连胜按"人 + 日期窗"查；玩家在两列中任一侧出现，故双侧各一复合索引。
@@ -190,6 +191,11 @@ CREATE INDEX IF NOT EXISTS {prefix}idx_duel_winner_date ON {prefix}duel_stats(wi
 CREATE INDEX IF NOT EXISTS {prefix}idx_duel_loser_date ON {prefix}duel_stats(loser_uuid, duel_date);
 -- 连胜扫描（ORDER BY created_at DESC, id DESC）与保留期清理（WHERE created_at < ?）
 CREATE INDEX IF NOT EXISTS {prefix}idx_duel_created ON {prefix}duel_stats(created_at);
+-- 写侧幂等化：duel_uid 的 UNIQUE 索引 —— 同键重复写被物理吞掉（SQLite/MySQL 均允许多个 NULL）。
+-- MySQL 不支持 CREATE INDEX IF NOT EXISTS，运行时经 DatabaseManager.createUniqueIndexIfMissing
+-- 兼容建立，本行为文档镜像。duel_uid 为写侧重试幂等键；duel_date/created_at 由结算时刻
+-- 快照传入，重试不重采样。
+CREATE UNIQUE INDEX IF NOT EXISTS {prefix}uq_duel_duel_uid ON {prefix}duel_stats(duel_uid);
 
 -- AI chat history
 CREATE TABLE IF NOT EXISTS {prefix}ai_chat_history (

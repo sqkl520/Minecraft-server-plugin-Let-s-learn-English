@@ -55,7 +55,9 @@ import com.letslearnenglish.minecraftplugin.config.ConfigManager;
  *
  * <p>同理第 2 条用 {@code recordDuelResult} 造数而不是手写 INSERT：既绕开
  * {@code duel_date} / {@code created_at} 两个 NOT NULL 列，又能顺带证明两条 COUNT
- * 没有写反（胜场数与败场数各自对得上）。
+ * 没有写反（胜场数与败场数各自对得上）。造数走的是幂等化后的 7 参签名（结算时刻
+ * 快照：duelUid + duelDate + createdAt 一并传入）—— S2 的两条 COUNT 判别口径不变，
+ * 每次调用都是新的随机 duelUid，不会命中唯一索引去重。
  */
 @DisplayName("决斗战绩三态读 —— 失败方向必须可分辨")
 class DuelStatsReadFailureDirectionTest {
@@ -135,10 +137,12 @@ class DuelStatsReadFailureDirectionTest {
     @DisplayName("S2：造 3 胜 2 负 → readFailed=false 且 (3,2)（两条 COUNT 没写反）")
     void recordedResultsAreCountedOnBothSides() {
         for (int i = 0; i < 3; i++) {
-            db.recordDuelResult(PLAYER, OPPONENT, 5, 1);
+            db.recordDuelResult(UUID.randomUUID(), PLAYER, OPPONENT, 5, 1,
+                    java.time.LocalDate.now().toString(), System.currentTimeMillis());
         }
         for (int i = 0; i < 2; i++) {
-            db.recordDuelResult(OPPONENT, PLAYER, 5, 2);
+            db.recordDuelResult(UUID.randomUUID(), OPPONENT, PLAYER, 5, 2,
+                    java.time.LocalDate.now().toString(), System.currentTimeMillis());
         }
 
         DatabaseManager.DuelStatsRead read = db.getDuelStatsWithStatus(PLAYER);
@@ -335,10 +339,12 @@ class DuelStatsReadFailureDirectionTest {
     /** 造真数据（3 胜 2 负），让「不吞」的那一侧 COUNT 返回一个真实数字。 */
     private void seedDuelRows() {
         for (int i = 0; i < 3; i++) {
-            db.recordDuelResult(PLAYER, OPPONENT, 5, 1);
+            db.recordDuelResult(UUID.randomUUID(), PLAYER, OPPONENT, 5, 1,
+                    java.time.LocalDate.now().toString(), System.currentTimeMillis());
         }
         for (int i = 0; i < 2; i++) {
-            db.recordDuelResult(OPPONENT, PLAYER, 5, 2);
+            db.recordDuelResult(UUID.randomUUID(), OPPONENT, PLAYER, 5, 2,
+                    java.time.LocalDate.now().toString(), System.currentTimeMillis());
         }
     }
 
