@@ -1295,14 +1295,33 @@ public class ReportGenerator {
         }
     }
 
-    /** F3：在线快照只许在异步段读（cache miss 时同步查库）；失败退化为 null 走库内直查。 */
+    /**
+     * F3：在线快照只许在异步段读（cache miss 时同步查库）；失败退化为 null 走库内直查。
+     *
+     * <p>PAPI 三态化（duel 先例 ②③）：三处「不可信」都退化为 {@code null}，由
+     * {@code collectSingle} 的既有库内直查回退接管（家长报告不再写空壳假 0）——
+     * ① {@code getPlayerStats} 抛 RuntimeException（原 catch）；② stats 为 null
+     * （防御分支）；③ {@code isStatsUnloaded}（读失败后补的空壳四字段全 0）。
+     * 判定顺序照 DataExporter 范式：isStatsUnloaded 紧跟 getPlayerStats 之后
+     * （cache miss 的 loadPlayerData 在那一步落失败标记，先读会漏判）。
+     * 成就行同批换 IfKnown：null（读失败）→ return null，成就数走库内直查
+     * {@code countAchievementsOrFail}，不再用「未知折 0」盖掉库内真实解锁数。
+     */
     private CumulativeSnapshot readSnapshot(UUID playerId) {
         try {
             PlayerDataStore store = plugin.getPlayerDataStore();
             PlayerDataStore.PlayerStats s = store.getPlayerStats(playerId);
+            if (s == null || store.isStatsUnloaded(playerId)) {
+                return null;
+            }
+            Integer unlockedIfKnown =
+                    plugin.getAchievementManager().getUnlockedCountIfKnown(playerId);
+            if (unlockedIfKnown == null) {
+                return null;
+            }
             return new CumulativeSnapshot(s.getTotalCorrect(), s.getTotalSessions(), s.getTotalScore(),
                     store.getConversationCount(playerId),
-                    plugin.getAchievementManager().getUnlockedCount(playerId));
+                    unlockedIfKnown);
         } catch (RuntimeException e) {
             return null;
         }

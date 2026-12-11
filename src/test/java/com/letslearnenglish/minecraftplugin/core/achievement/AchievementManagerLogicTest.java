@@ -683,6 +683,60 @@ class AchievementManagerLogicTest {
             assertTrue(failing.getUnlockedAchievements(player).isEmpty(),
                     "数据读不到时任何阈值都不该让成就在内存里冒出来");
         }
+
+        /**
+         * PAPI 三态化：IfKnown 双双返回 {@code null}（读失败/缓存未加载）。
+         *
+         * <p>用 {@link #failingManager()} 夹具（真实仓储 + 不可用连接替身）——
+         * 不自造「findUnlocked 返 null」的替身形状：那会绕过仓储真实的 null 路径，
+         * 替身照抄错误假设 = 假绿。发布面（PAPI）据此发空串而不是假 0 / 假 ✗。
+         */
+        @Test
+        @DisplayName("C3：IfKnown 读失败 → 计数与动态位双双返回 null（未知可区分）")
+        void ifKnownNullOnReadFailure() {
+            AchievementManager failing = failingManager();
+
+            assertNull(failing.getUnlockedCountIfKnown(player),
+                    "读失败必须返回 null（未知）—— 折成 0 就是把「读不到」发布成「确实 0 个」");
+            assertNull(failing.hasAchievementIfKnown(player, Achievement.FIRST_WORD),
+                    "读失败必须返回 null —— 折成 false 就是把「读不到」发布成「确实未解锁」");
+
+            // 对照：旧两态方法在同一状态下仍按视图层口径折叠（0 / false），两层契约并存不互踩。
+            assertEquals(0, failing.getUnlockedCount(player), "视图层口径不变（未知 → 0）");
+            assertFalse(failing.hasAchievement(player, Achievement.FIRST_WORD),
+                    "视图层口径不变（未知 → false）");
+        }
+
+        /**
+         * PAPI 三态化：已确认值的三态语义 —— 空库（真实 SQLite，0 行）→ {@code 0} /
+         * {@code false} 是<b>确认值</b>（非 null），与读失败 null 可区分。
+         */
+        @Test
+        @DisplayName("C4：IfKnown 确认值 —— 空库 0/false，3 项 3/true（与读失败 null 可区分）")
+        void ifKnownConfirmedZeroVsValue() throws Exception {
+            // 空库：0 行成就 → 确认值（非 null）。
+            assertEquals(Integer.valueOf(0), manager.getUnlockedCountIfKnown(player),
+                    "空库是已确认的 0（非 null）—— 与「读失败 null」在三态上必须可区分");
+            assertEquals(Boolean.FALSE, manager.hasAchievementIfKnown(player, Achievement.FIRST_WORD),
+                    "空库的未解锁是确认值 false（非 null）");
+
+            // 解锁 3 项后：确认值 3 / true。（WORDS_25 无前置，FIRST_WORD/STREAK_3
+            // 的前置均 default true；stubStats 供 checkSessionAchievements 内部读取。）
+            // 注意 checkSessionAchievements(1,0,1,"normal") 会连带解锁
+            // PERFECT_SESSION（1 对 0 错 = 整场全对）—— 所以显式 tryUnlock 只列
+            // WORDS_25 / STREAK_3，计数却是 FIRST_WORD + PERFECT_SESSION +
+            // WORDS_25 + STREAK_3 = 4。断言按真实链路写 4。
+            stubStats(30, 0, 1);
+            manager.checkSessionAchievements(player, 1, 0, 1, "normal"); // FIRST_WORD + PERFECT_SESSION
+            manager.tryUnlock(player, Achievement.WORDS_25);
+            manager.tryUnlock(player, Achievement.STREAK_3);
+            assertEquals(Integer.valueOf(4), manager.getUnlockedCountIfKnown(player));
+            assertEquals(Boolean.TRUE, manager.hasAchievementIfKnown(player, Achievement.FIRST_WORD));
+
+            // C1 的 0 基契约零改动：旧两态方法仍绿。
+            assertEquals(4, manager.getUnlockedCount(player));
+            assertTrue(manager.hasAchievement(player, Achievement.FIRST_WORD));
+        }
     }
 
     // ==================================================================

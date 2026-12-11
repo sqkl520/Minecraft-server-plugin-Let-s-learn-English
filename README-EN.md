@@ -175,11 +175,11 @@ the quota by answering.
 **Check the log.** A successful merge prints one INFO line:
 
 ```
-Merged messages/zh.yml (v26 -> v28): <n> user value(s) kept, <n> new key(s) added,
+Merged messages/zh.yml (v26 -> v29): <n> user value(s) kept, <n> new key(s) added,
 <n> obsolete key(s) kept, <n> type conflict(s) resolved (pre-upgrade snapshot: messages/zh.yml.bak)
 ```
 
-`en.yml` gets an identical line. The `v26 -> v28` in parentheses is the **message file's
+`en.yml` gets an identical line. The `v26 -> v29` in parentheses is the **message file's
 `config-version`**, not the plugin version; upgrading from an older release starts at a lower number.
 The number that matters is `new key(s) added` — it must be greater than 0.
 
@@ -187,7 +187,7 @@ If the word banks were replaced, you also get a WARNING: `Built-in word banks up
 
 **Then check the file.** Open `plugins/LetsLearnEnglish/messages/zh.yml` directly:
 
-- its `config-version` is now `28`
+- its `config-version` is now `29` (equal to the `config-version` at the top of the bundled `messages/zh.yml`)
 - a `zh.yml.bak` sits next to it
 - the new keys are searchable (try searching for keys starting with `answer-`)
 
@@ -255,7 +255,7 @@ default. Add them only when you want to customise them.
 - **Statistics HTTP dashboard** — ECharts web panel with two-layer protection: IP whitelist (CIDR-aware) + HTTP Basic Auth
 - **Nine module switches** — word-system / ai-chat / duel / checkin / daily-challenges / leaderboard / achievements / rewards plus the progress-system umbrella; all follow "hide entry + silence events + never delete data", effective on `/lea reload`
 - **Bilingual UI** — Chinese/English toggle in the main menu; custom message prefixes
-- **Fully-commented config** — 836 lines of `config.yml`, every key documenting its behavior and side effects
+- **Fully-commented config** — 857 lines of `config.yml`, every key documenting its behavior and side effects
 
 ### Maintenance
 
@@ -345,8 +345,10 @@ so the button is **only rendered for players holding that node** and ordinary pl
 Key settings (`config.yml`, fully commented in Chinese):
 
 ```yaml
-general:
+server:
   enabled: true           # Per-server master switch (survival/PvP servers often false)
+
+general:
   language: "zh"          # Default language (zh/en)
   check-updates: true     # Check for updates on startup
 
@@ -502,7 +504,7 @@ Player (no client mod needed)
 | Layer | What's used |
 |---|---|
 | Server | Paper 1.21.4 – 1.21.11 (Java 21) / Paper 26.1+ (Java 25) |
-| Language | Java 21 (105 source files, ~59,600 lines) |
+| Language | Java 21 (112 source files, ~63,100 lines) |
 | Database | SQLite (default, bundled) / MySQL (`mysql-connector-j` shaded into the JAR) |
 | AI | DeepSeek API via `java.net.http.HttpClient`, async with per-player rate limiting |
 | Tests | JUnit 5 + Mockito, **2102** tests plus a JaCoCo coverage gate (56.21% line coverage, 11799/20990) |

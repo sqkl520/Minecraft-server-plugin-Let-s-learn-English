@@ -3600,15 +3600,15 @@ public class DatabaseManager {
     // ============================================================
 
     /**
-     * Get a player's check-in data (last date and streak).
-     * Returns null if the player has never checked in.
+     * 墓碑：原两态读 {@code getCheckInData(UUID)}（读失败与「从未签到」都返回
+     * {@code null}）已删除 —— 它的静默折叠正是 PAPI {@code %lle_streak%} 假 0 的产地，
+     * 唯一调用点（LLEPapiExpansion）已同批切换到三态版 {@link #loadCheckInData}。
+     * 新调用方一律直接用 {@link #loadCheckInData}（返回 {@link CheckInLoad}，
+     * {@code readFailed} 把「读不到」与「确实没有记录」分开），不得再引入两态读面。
      */
-    public CheckInData getCheckInData(UUID playerId) {
-        return loadCheckInData(playerId).data();
-    }
-
     /**
-     * EH-03（round3）：{@link #getCheckInData} 的可区分版本。
+     * EH-03（round3）：三态签到读（取代已删除的两态 {@code getCheckInData}，
+     * 见上方墓碑注释）。
      *
      * <p>原实现把「读库失败」与「确实从未签到」都返回 {@code null}，签到逻辑据此
      * 判成"首次签到"，把玩家的真实 {@code streak} 覆盖为 1 —— DB 抖一次就毁掉

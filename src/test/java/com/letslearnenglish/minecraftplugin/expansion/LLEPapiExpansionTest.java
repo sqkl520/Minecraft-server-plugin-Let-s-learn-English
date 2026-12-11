@@ -234,6 +234,12 @@ class LLEPapiExpansionTest {
         when(statement.executeQuery()).thenReturn(resultSet);
         when(resultSet.next()).thenReturn(false);
 
+        // PAPI 三态化：streak 案走三态 loadCheckInData。默认给「无行 + 读成功」
+        //（= 已确认 0 → "0"），维持 C3「不受 showResults 门约束」对照断言的取值路径；
+        // 用例要别的形态时自行覆盖。
+        when(db.loadCheckInData(any(UUID.class)))
+                .thenReturn(new DatabaseManager.CheckInLoad(null, false));
+
         offlineTarget = offlinePlayer(TARGET_ID);
         target = onlinePlayer(TARGET_ID);
         viewer = onlinePlayer(VIEWER_ID);
@@ -599,15 +605,19 @@ class LLEPapiExpansionTest {
     @Test
     @DisplayName("B10b：rank/streak/longest_streak/achievements 同样不碰 getPlayerStats")
     void nonStatsPlaceholdersDoNotReadPlayerStats() {
-        when(db.getCheckInData(TARGET_ID)).thenReturn(new CheckInData("2026-01-20", 5));
+        // PAPI 三态化：两态 getCheckInData 已删除，桩换三态 loadCheckInData
+        //（有行 + readFailed=false → streak 照常渲染数字）。
+        when(db.loadCheckInData(TARGET_ID))
+                .thenReturn(new DatabaseManager.CheckInLoad(new CheckInData("2026-01-20", 5), false));
         // R-47：rank 改成异步补读，首轮返回空串；这里只需要它不碰 getPlayerStats。
         when(store.getAuthoritativeRankWithStatus(TARGET_ID))
                 .thenReturn(PlayerDataStore.AuthoritativeRankLoad.ranked(3));
-        when(achievements.getUnlockedCount(TARGET_ID)).thenReturn(3);
+        // 桩换三态 IfKnown；longest_streak 走下方 JDBC 链桩（无行 → 确认 0）。
+        when(achievements.getUnlockedCountIfKnown(TARGET_ID)).thenReturn(3);
 
         assertEquals("", plain("rank"), "R-47：首轮在途 → 空串（不是「未上榜」）");
         assertEquals("5", plain("streak"));
-        assertEquals("0", plain("longest_streak"), "无行 → 0（见 E6/E7）");
+        assertEquals("0", plain("longest_streak"), "无行 → 已确认 0（见 E6/E7）");
         assertEquals("3/" + Achievement.values().length, plain("achievements"));
 
         verify(store, never()).getPlayerStats(any(UUID.class));
@@ -1013,19 +1023,24 @@ class LLEPapiExpansionTest {
     @Test
     @DisplayName("E4：achievements 计数用 values().length，不写死 22")
     void achievementsCountUsesEnumSize() {
-        when(achievements.getUnlockedCount(TARGET_ID)).thenReturn(3);
+        // PAPI 三态化：桩换三态 IfKnown（分母仍来自 Achievement.values().length，E4 锚点不变）。
+        when(achievements.getUnlockedCountIfKnown(TARGET_ID)).thenReturn(3);
         assertEquals("3/" + Achievement.values().length, plain("achievements"));
     }
 
     @Test
     @DisplayName("E5：动态成就位输出 ✓/✗，未知 id 返回 null")
     void dynamicAchievementPlaceholder() {
-        when(achievements.hasAchievement(TARGET_ID, Achievement.FIRST_WORD)).thenReturn(true);
+        // PAPI 三态化：桩换三态 hasAchievementIfKnown（Boolean）。
+        when(achievements.hasAchievementIfKnown(TARGET_ID, Achievement.FIRST_WORD))
+                .thenReturn(Boolean.TRUE);
         assertEquals("✓", plain("achievement_first_word"));
 
-        when(achievements.hasAchievement(any(UUID.class), eq(Achievement.FIRST_WORD))).thenReturn(false);
+        when(achievements.hasAchievementIfKnown(any(UUID.class), eq(Achievement.FIRST_WORD)))
+                .thenReturn(Boolean.FALSE);
         OfflinePlayer other = offlinePlayer(OTHER_ID);
-        assertEquals("✗", expansion.onRequest(other, "achievement_first_word"));
+        assertEquals("✗", expansion.onRequest(other, "achievement_first_word"),
+                "false = 已确认未解锁 → 照常渲染 ✗（与读失败空串划清界限）");
 
         assertNull(plain("achievement_nonexistent"), "未知成就 id 保留 null 契约");
     }
@@ -1033,7 +1048,9 @@ class LLEPapiExpansionTest {
     @Test
     @DisplayName("E6：streak 取签到表（P3-03），longest_streak 取 player_data 列")
     void streakSourcesAreDistinct() throws Exception {
-        when(db.getCheckInData(TARGET_ID)).thenReturn(new CheckInData("2026-01-20", 5));
+        // PAPI 三态化：getCheckInData 桩换三态 loadCheckInData（readFailed=false）。
+        when(db.loadCheckInData(TARGET_ID))
+                .thenReturn(new DatabaseManager.CheckInLoad(new CheckInData("2026-01-20", 5), false));
         when(resultSet.next()).thenReturn(true);
         when(resultSet.getInt("longest_streak")).thenReturn(7);
 
@@ -1044,7 +1061,9 @@ class LLEPapiExpansionTest {
     @Test
     @DisplayName("E7：签到表无行 → streak 是 0（不是 null / NPE）")
     void streakFallsBackToZero() {
-        when(db.getCheckInData(TARGET_ID)).thenReturn(null);
+        // PAPI 三态化：三态读的无行形态（data=null + readFailed=false）= 已确认 0 → "0"。
+        when(db.loadCheckInData(TARGET_ID))
+                .thenReturn(new DatabaseManager.CheckInLoad(null, false));
         assertEquals("0", plain("streak"));
     }
 
@@ -1073,11 +1092,13 @@ class LLEPapiExpansionTest {
     }
 
     @Test
-    @DisplayName("E10：getPlayerStats 为 null（防御分支）时给 \"0\"，不抛")
+    @DisplayName("E10：getPlayerStats 为 null（防御分支）时给空串，不抛（PAPI 三态化）")
     void nullStatsFallsBackToZero() {
         when(store.getPlayerStats(any(UUID.class))).thenReturn(null);
-        assertEquals("0", self("score"));
-        assertEquals("0", self("sessions"));
+        // PAPI 三态化：null stats（防御分支）从假 "0" 改为空串 —— 「还不知道」不再
+        // 发布成数字。生产不可达（getPlayerStats 契约非 null），这里钉的是防御分支方向。
+        assertEquals("", self("score"));
+        assertEquals("", self("sessions"));
     }
 
     @Test
@@ -1088,8 +1109,8 @@ class LLEPapiExpansionTest {
         // 与 COINS_UNKNOWN 的空串契约自相矛盾 —— 同一份代码里「金币未知」有两种展示。
         // 现在 coins_earned 已在 stats 读取之前返回（见 resolveRequest 的提前 switch）。
         assertEquals("", self("coins_earned"));
-        // 而真正的 PlayerStats 族保持原口径。
-        assertEquals("0", self("score"));
+        // PAPI 三态化：PlayerStats 族保持原口径改成空串（E10 同源）。
+        assertEquals("", self("score"));
     }
 
     @Test

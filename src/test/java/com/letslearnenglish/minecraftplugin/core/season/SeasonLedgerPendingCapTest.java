@@ -163,8 +163,7 @@ class SeasonLedgerPendingCapTest {
         when(plugin.getDatabaseManager()).thenReturn(db);
 
         List<LeaderboardEntry> top = List.of(new LeaderboardEntry(TOP1_ID, "Alice", 1000L, 0, 0, 0, 1));
-        when(dataStore.getRankedPlayersForPeriod(anyInt(), any(LocalDate.class), any(LocalDate.class)))
-                .thenReturn(top);
+        // PAPI 三态化对账：refreshCacheSync 已切三态 4 参版，两态孤儿桩删除。
         when(dataStore.loadRankedPlayersForPeriod(anyInt(), any(LocalDate.class), any(LocalDate.class), anyBoolean()))
                 .thenReturn(new PlayerDataStore.RankedPlayersLoad(top, false));
 

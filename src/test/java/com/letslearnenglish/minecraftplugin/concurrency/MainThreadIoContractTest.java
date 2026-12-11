@@ -197,7 +197,9 @@ class MainThreadIoContractTest {
             "getSessionPreview", "getChatFeedback",
             "getDuelStatsWithStatus", "getDuelWinStreak",
             "getOnboardingStep", "loadOnboardingStep",
-            "getCheckInData", "loadCheckInData",
+            // 两态 getCheckInData 已删除（PAPI 三态化批次，墓碑见 DatabaseManager）；
+            // 名单里只保留三态 loadCheckInData。
+            "loadCheckInData",
             "loadCheerers", "getCheerers", "countUnreadCheers", "getCheerStatsRow",
             // D4：广场打开路径上那次「有界同步查询」（plan-social §3.2 已接受，但此前
             // 不在任何门禁覆盖内 —— 它是本 lint 的隐形人）。收进名单后调用点才可见：

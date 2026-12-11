@@ -571,6 +571,20 @@ public class SeasonManager {
         runAsync(this::refreshCacheSync);
     }
 
+    /**
+     * PAPI 三态化（本批缺陷修复）：刷新赛季榜快照改走三态读 ——
+     * {@code loadRankedPlayersForPeriod(CACHE_LIMIT, start, end, false)}（显式 4 参
+     * {@code false} = 展示口径排除隐身者，与原两态版行为逐字节一致，且与 Season 系
+     * 测试既有的 anyBoolean 三态桩重合）。
+     *
+     * <p>读失败（{@code readFailed()==true}）记 WARNING 后<b>直接 return</b>：
+     * 保留旧 {@link #topCache}（stale-while-revalidate）—— 旧榜快照优于把「读不到」
+     * 发布成「全员未上榜」。空 {@code topCache} + 读失败时维持空快照（渲染「未上榜」），
+     * 这是<b>已登记的冷启动残余</b>（首次成功刷新前快照为空，读失败仍渲染「未上榜」；
+     * CHANGELOG Issues 收口，后续批次再治）。
+     *
+     * <p>{@code isEnabled} 清空分支、{@code getRankOf} / {@code daysLeft} 均不动。
+     */
     private void refreshCacheSync() {
         if (!isEnabled()) {
             topCache = Collections.emptyList();
@@ -578,8 +592,16 @@ public class SeasonManager {
         }
         int id = currentSeasonId(LocalDate.now());
         SeasonWindow window = windowOf(id);
-        List<LeaderboardEntry> entries = plugin.getPlayerDataStore()
-                .getRankedPlayersForPeriod(CACHE_LIMIT, window.start(), window.end());
+        PlayerDataStore.RankedPlayersLoad load = plugin.getPlayerDataStore()
+                .loadRankedPlayersForPeriod(CACHE_LIMIT, window.start(), window.end(), false);
+        if (load.readFailed()) {
+            plugin.getLogger().warning(
+                    "Failed to refresh season rank cache — keeping the previous snapshot"
+                            + " (stale-while-revalidate); unranked text may be shown until the"
+                            + " next successful refresh");
+            return;
+        }
+        List<LeaderboardEntry> entries = load.entries();
         List<SeasonRankRow> fresh = new ArrayList<>(entries.size());
         for (LeaderboardEntry entry : entries) {
             fresh.add(new SeasonRankRow(entry.rank, entry.playerId, entry.playerName, entry.score));

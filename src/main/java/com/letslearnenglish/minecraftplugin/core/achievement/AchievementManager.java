@@ -108,14 +108,36 @@ public class AchievementManager {
 
     /**
      * Check if a player has unlocked an achievement.
+     *
+     * <p>视图层口径（未知折成 {@code false}）。发布面（PAPI 计数等必须区分
+     * 「读失败/未加载」与「已确认未解锁」的调用方）必须改用
+     * {@link #hasAchievementIfKnown}。
      */
     public boolean hasAchievement(UUID playerId, Achievement achievement) {
+        Boolean known = hasAchievementIfKnown(playerId, achievement);
+        return known != null && known;
+    }
+
+    /**
+     * {@link #hasAchievement} 的三态版（PAPI 发布面专用）：
+     * {@code null} = 读失败 / 缓存未加载（「还不知道」）；
+     * {@code false} = <b>已确认</b>未解锁；{@code true} = 已解锁。
+     *
+     * <p>内部沿用既有 load-then-get 形状：先读 {@link #unlockedCache}，miss 则
+     * {@link #loadPlayerAchievements} 后再读。由于 loadPlayerAchievements 读失败
+     * 时不落缓存（A6-1），第二次 get 仍为 {@code null} 即「未知」，与「已确认
+     * {@code false}」（缓存已加载、集合里没有该 id）可区分。
+     *
+     * <p>视图层（ProfileGUI 旧路径 / LetsLearnEnglishAPI / 报告）应继续用旧方法，
+     * 旧方法现委托本方法把未知折成 {@code false} —— 两层的差异只在「未知」的处置。
+     */
+    public Boolean hasAchievementIfKnown(UUID playerId, Achievement achievement) {
         Set<String> unlocked = unlockedCache.get(playerId);
         if (unlocked == null) {
             loadPlayerAchievements(playerId);
             unlocked = unlockedCache.get(playerId);
         }
-        return unlocked != null && unlocked.contains(achievement.getId());
+        return unlocked != null ? unlocked.contains(achievement.getId()) : null;
     }
 
     /**
@@ -139,14 +161,36 @@ public class AchievementManager {
 
     /**
      * Get the count of unlocked achievements for a player.
+     *
+     * <p>视图层口径（未知折成 {@code 0}，0 基契约冻结）。发布面（PAPI 计数等必须区分
+     * 「读失败/未加载」与「已确认 0」的调用方）必须改用
+     * {@link #getUnlockedCountIfKnown}。
      */
     public int getUnlockedCount(UUID playerId) {
+        Integer known = getUnlockedCountIfKnown(playerId);
+        return known == null ? 0 : known;
+    }
+
+    /**
+     * {@link #getUnlockedCount} 的三态版（PAPI 发布面专用）：
+     * {@code null} = 读失败 / 缓存未加载（「还不知道」）；
+     * 非 null = <b>已确认</b>的解锁数（0 是合法的确认值）。
+     *
+     * <p>内部沿用既有 load-then-get 形状：先读 {@link #unlockedCache}，miss 则
+     * {@link #loadPlayerAchievements} 后再读。由于 loadPlayerAchievements 读失败
+     * 时不落缓存（A6-1），第二次 get 仍为 {@code null} 即「未知」，与「已确认 0」
+     * （缓存已加载、空集合）可区分。
+     *
+     * <p>视图层（ProfileGUI 旧路径 / API / 报告）应继续用旧方法 —— 旧方法现委托
+     * 本方法把未知折成 0，两层共享同一次加载，零双读。
+     */
+    public Integer getUnlockedCountIfKnown(UUID playerId) {
         Set<String> unlocked = unlockedCache.get(playerId);
         if (unlocked == null) {
             loadPlayerAchievements(playerId);
             unlocked = unlockedCache.get(playerId);
         }
-        return unlocked != null ? unlocked.size() : 0;
+        return unlocked != null ? unlocked.size() : null;
     }
 
     /**

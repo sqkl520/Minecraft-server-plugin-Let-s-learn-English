@@ -443,7 +443,8 @@ class ProfileOpenAsyncTest {
             when(dataStore.getPlayerStats(TARGET_ID)).thenThrow(new RuntimeException("boom-stats"));
             AchievementManager am = mock(AchievementManager.class);
             when(plugin.getAchievementManager()).thenReturn(am);
-            when(am.getUnlockedCount(TARGET_ID)).thenThrow(new RuntimeException("boom-ach"));
+            // PAPI 三态化：IfKnown null（读失败）→ unlocked null → 同上哨兵，不伪造 0/total。
+            when(am.getUnlockedCountIfKnown(TARGET_ID)).thenThrow(new RuntimeException("boom-ach"));
             DatabaseManager db = mock(DatabaseManager.class);
             when(plugin.getDatabaseManager()).thenReturn(db);
             when(db.getDuelStatsWithStatus(TARGET_ID)).thenThrow(new RuntimeException("boom-duel"));
@@ -480,6 +481,85 @@ class ProfileOpenAsyncTest {
             // 失败必须带栈告警，而不是静默吞掉（L2 口径）。
             verify(logger, org.mockito.Mockito.atLeastOnce())
                     .log(eq(java.util.logging.Level.WARNING), anyString(), any(Throwable.class));
+        }
+
+        @Test
+        @DisplayName("空壳 stats（isStatsUnloaded）→ snapshot.stats=null → daily.load-failed + 槽位停「加载中」")
+        void profileBackfillShellStatsYieldsLoadFailed() {
+            // PAPI 三态化（duel 先例 ②③）：getPlayerStats 返回的是「读失败后补的
+            // 空壳四字段全 0」—— 它不是 null，但同样不可当真值回填。回填侧必须在
+            // getPlayerStats 之后立即判 isStatsUnloaded（DataExporter 范式），置 null
+            // 让既有 null 哨兵接管。判别力：删掉回填侧的空壳守卫，空壳 stats 非 null
+            // → slot 11/12/14 被写成假 0 → 断言红。
+            when(configManager.isDuelEnabled()).thenReturn(false);
+            when(configManager.isAchievementsEnabled()).thenReturn(true);
+            when(plugin.isEnabled()).thenReturn(true);
+            // 空壳形态：getPlayerStats 返回非 null 对象 + isStatsUnloaded=true。
+            when(dataStore.getPlayerStats(TARGET_ID)).thenReturn(new PlayerDataStore.PlayerStats());
+            when(dataStore.isStatsUnloaded(TARGET_ID)).thenReturn(true);
+            // 成就正常读（本用例只钉 stats 空壳这一路）。
+            AchievementManager am = mock(AchievementManager.class);
+            when(plugin.getAchievementManager()).thenReturn(am);
+            when(am.getUnlockedCountIfKnown(TARGET_ID)).thenReturn(2);
+            MessageUtil messageUtil = mock(MessageUtil.class);
+            when(messageUtil.getPlayerMessage(any(), anyString(), any(String[].class))).thenReturn("");
+            when(plugin.getMessageUtil()).thenReturn(messageUtil);
+
+            Harness harness = new Harness(false);
+
+            try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class);
+                 MockedConstruction<ItemStack> ignored = itemStackMock(harness.itemMaterials)) {
+                bukkit.when(Bukkit::getScheduler).thenReturn(harness.scheduler);
+                stubCreateAndOpen(bukkit, harness);
+                new ProfileGUI(plugin).open(viewer, TARGET_ID);
+            }
+
+            assertEquals(1, harness.writesTo(WORDS_SLOT),
+                    "空壳 stats 不得回填 —— 应保持「加载中」占位；写 2 次说明空壳被当成了真值");
+            assertEquals(1, harness.writesTo(ACCURACY_SLOT));
+            assertEquals(1, harness.writesTo(SESSIONS_SLOT));
+            // 成就那一路正常 → 照常回填（写 2 次：占位 → 数值），证明失败只影响 stats 段。
+            assertEquals(2, harness.writesTo(ACHIEVEMENTS_SLOT),
+                    "成就路正常时必须照常回填 —— 失败收口应是逐段的，不是整页放弃");
+            // 整页终态提示必须出现（既有 null 哨兵接管）。
+            verify(messageUtil, times(1))
+                    .getPlayerMessage(any(), eq("daily.load-failed"), any(String[].class));
+        }
+
+        @Test
+        @DisplayName("成就 IfKnown null（读失败）→ snapshot.unlockedCount=null → daily.load-failed + 槽位停「加载中」")
+        void profileBackfillUnknownAchievementsYieldsLoadFailed() {
+            // PAPI 三态化：getUnlockedCountIfKnown 的 null（读失败/缓存未加载）保持
+            // unlocked=null → 既有 null 哨兵接管。旧实现把未知折成 0 → 0/total。
+            when(configManager.isDuelEnabled()).thenReturn(false);
+            when(configManager.isAchievementsEnabled()).thenReturn(true);
+            when(plugin.isEnabled()).thenReturn(true);
+            when(dataStore.getPlayerStats(TARGET_ID)).thenReturn(new PlayerDataStore.PlayerStats());
+            when(dataStore.isStatsUnloaded(TARGET_ID)).thenReturn(false);
+            AchievementManager am = mock(AchievementManager.class);
+            when(plugin.getAchievementManager()).thenReturn(am);
+            when(am.getUnlockedCountIfKnown(TARGET_ID)).thenReturn(null);
+            MessageUtil messageUtil = mock(MessageUtil.class);
+            when(messageUtil.getPlayerMessage(any(), anyString(), any(String[].class))).thenReturn("");
+            when(plugin.getMessageUtil()).thenReturn(messageUtil);
+
+            Harness harness = new Harness(false);
+
+            try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class);
+                 MockedConstruction<ItemStack> ignored = itemStackMock(harness.itemMaterials)) {
+                bukkit.when(Bukkit::getScheduler).thenReturn(harness.scheduler);
+                stubCreateAndOpen(bukkit, harness);
+                new ProfileGUI(plugin).open(viewer, TARGET_ID);
+            }
+
+            assertEquals(1, harness.writesTo(ACHIEVEMENTS_SLOT),
+                    "成就读失败不得回填 —— 伪造 0/total 会把「查不到」显示成「一个成就都没解锁」");
+            assertEquals("LOADING_MARK", harness.loreOf(ACHIEVEMENTS_SLOT, 0),
+                    "slot 18 的 lore 首行必须是「加载中」占位");
+            assertEquals(2, harness.writesTo(WORDS_SLOT),
+                    "stats 段正常时照常回填（占位 → 数值）—— 失败收口是逐段的");
+            verify(messageUtil, times(1))
+                    .getPlayerMessage(any(), eq("daily.load-failed"), any(String[].class));
         }
 
         /**
