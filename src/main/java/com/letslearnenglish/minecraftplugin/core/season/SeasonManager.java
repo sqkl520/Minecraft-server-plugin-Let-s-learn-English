@@ -66,7 +66,7 @@ import java.util.logging.Level;
  *
  * <p><b>经济门裁决（plan-season §1.4）</b>：赛季奖励不走 {@code money.daily-cap}
  * （{@code depositCappedReward} 会把大奖 clamp 到当日剩余额度），走直发：
- * {@code eco.depositPlayer} + {@code DatabaseManager.recordCoinsEarned}（lifetime 记账），
+ * {@code eco.depositPlayer} + {@code DatabaseManager.recordCoinsEarnedCents}（lifetime 记账），
  * <b>不注入</b> {@code todayCoinsCache}（不挤占当日答题额度）。理由：赛季奖励一次性、
  * 有排名门槛、有台账幂等防重，与"可重复的日常收益"语义不同。无 Vault 时静默降级：
  * 只广播不发钱，台账行<b>保持 pending</b>（不标记不销毁——Vault 就位后任意进服/
@@ -2201,10 +2201,11 @@ public class SeasonManager {
             // lifetime 记账（供统计/成就口径）；刻意不注入 RewardEngine.todayCoinsCache
             // R11：流水写失败必须可见。钱已经通过 Vault 发出去了，失败方向是「统计偏少」
             // 而不是「玩家没拿到」，所以不阻断、不回滚 —— 但也不能像原来那样丢弃返回值。
-            if (!plugin.getDatabaseManager().recordCoinsEarned(player.getUniqueId(), amount)) {
+            // D6 修复：直接把分值传给写侧（消除 double 往返），元值仅用于日志文案。
+            if (!plugin.getDatabaseManager().recordCoinsEarnedCents(player.getUniqueId(), cents)) {
                 plugin.getLogger().warning("Season reward paid to " + player.getName()
                         + " (" + amount + ") but the lifetime coin ledger write FAILED —"
-                        + " total_coins_earned is now under-reported for this player.");
+                        + " total_coins_earned_cents is now under-reported for this player.");
             }
             return amount;
         }

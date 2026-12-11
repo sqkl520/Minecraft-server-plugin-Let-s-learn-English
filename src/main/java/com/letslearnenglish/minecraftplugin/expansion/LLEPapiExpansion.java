@@ -9,6 +9,7 @@ import com.letslearnenglish.minecraftplugin.core.word.WordManagerImpl;
 import com.letslearnenglish.minecraftplugin.data.DatabaseManager;
 import com.letslearnenglish.minecraftplugin.data.PlayerDataStore;
 import com.letslearnenglish.minecraftplugin.data.repository.PlayerDirectoryRepository;
+import com.letslearnenglish.minecraftplugin.util.CoinsFormat;
 import me.clip.placeholderapi.expansion.PlaceholderExpansion;
 import me.clip.placeholderapi.expansion.Relational;
 import org.bukkit.OfflinePlayer;
@@ -828,7 +829,7 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
         // 无 viewer 上下文的 plain 入口一律非本人），miss 的 fail-closed 仍与「已隐藏」同口径。
         // 榜单全息字、别的插件 /papi parse 对离线玩家走 showInSquare/showResults 的公开判定。
         // 改用 loadProfileSettingsForDisplay：缓存命中零 IO；miss 时同步查一行
-        // player_profiles（与本方法已有的 getPlayerStats / getCoinsEarned 同级成本），
+        // player_profiles（与本方法已有的 getPlayerStats / getCoinsEarnedCents 同级成本），
         // 只有查询失败才落 unresolvedFallback()。同样绝不写本质缓存。
         PlayerDataStore.ProfileSettings ps = store.loadProfileSettingsForDisplay(playerId);
 
@@ -1102,10 +1103,13 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
      * 会短暂显示空串。这是刻意选择的交换——空串是一个「还没有」的诚实表达，
      * 而同步查库换来的是把服务器拖住的风险。金币不是必须实时到秒的数字。
      *
-     * <p><b>正确性</b>：{@code total_coins_earned} 只随发币单调递增（
+     * <p><b>正确性</b>：{@code total_coins_earned_cents} 只随发币单调递增（
      * {@code DatabaseManager.adjustCoins} 只有 {@code col = col + amount} 一条写路径），
      * 因此 60s 陈旧值最多是「偏少」，绝不会显示一个玩家从未拥有过的数字；
      * {@code /lea reset} 把行删掉后最坏显示 60s 旧值，属可接受窗口。
+     * <b>单位</b>（D6 修复）：缓存存的是<b>分</b>（1 元 = 100 分），渲染在
+     * {@link #getCoinsCached} 经 {@code CoinsFormat.displayCents} 一处换元 ——
+     * 整元输出与旧版逐字节一致，亚元为定宽两位小数。
      *
      * @param playerId 目标玩家（非 null，由调用链保证）
      * @return 已确认的库内值字符串；暂不可知时返回空串（永不返回 {@code null}，
@@ -1116,7 +1120,8 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
         CoinsEntry entry = coinsCache.get(playerId);
         if (entry != null && now < entry.expiresAt) {
             // 命中窗口内：null = 上一轮读失败（退避未到），仍是「未知」。
-            return entry.value == null ? COINS_UNKNOWN : String.valueOf(entry.value);
+            // D6 修复：value 是分，渲染层 CoinsFormat.displayCents 换元显示。
+            return entry.value == null ? COINS_UNKNOWN : CoinsFormat.displayCents(entry.value);
         }
         // 从未读过 / 已过期：抢占「在途」窗口（短 TTL 的未知条目），抢到的那个线程
         // 负责排一次异步读；并发调用方看到这个未过期的未知条目就只返回空串。
@@ -1125,7 +1130,7 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
         if (prev != null) {
             // 别人先一步占了窗口（或填了真值）：不重复排队。
             if (now < prev.expiresAt) {
-                return prev.value == null ? COINS_UNKNOWN : String.valueOf(prev.value);
+                return prev.value == null ? COINS_UNKNOWN : CoinsFormat.displayCents(prev.value);
             }
             // 已过期 → 本次抢到补读权。用 replace(旧值, 新值) 而非裸 put：并发下另一个
             // 线程可能刚好把**真值**写进来，裸 put 会把它盖成「未知」，凭空多一次空串
@@ -1146,7 +1151,7 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
      * 是无锁的 {@code ConcurrentHashMap.put}，跨线程安全。
      *
      * <p>失败/异常口径：一律落 {@code value = null} + {@link #COINS_RETRY_TTL_MILLIS}
-     * 退避，<b>不记 WARNING</b>（PAPI 每秒可能被调多次；{@code getCoinsEarned} 内部
+     * 退避，<b>不记 WARNING</b>（PAPI 每秒可能被调多次；{@code getCoinsEarnedCents} 内部
      * 已按行记过日志），也<b>绝不</b>把失败折成 0 写进缓存 —— 那会把「不知道」
      * 固化成「确实是 0」。
      */
@@ -1155,13 +1160,15 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
             plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
                 Long value = null;
                 try {
-                    // R22-D2：走三态版而不是 getCoinsEarned —— 后者的 SQLException 分支
+                    // R22-D2：走三态版而不是两态读 —— 后者的 SQLException 分支
                     // return 0L，与「确实赚了 0 枚」逐字节同形，本方法下方 finally 里的
                     // 「失败 → null + 退避」承诺因此永远收不到信号（异常在 DatabaseManager
                     // 内部就被吃掉了）。失败必须显式落成「未知」，否则记分板会显示一个
                     // 看起来可信的假 0，并走 60s 确认值 TTL（而不是 15s 退避）。
-                    DatabaseManager.CoinsEarnedRead read =
-                            plugin.getDatabaseManager().getCoinsEarnedWithStatus(playerId);
+                    // D6 修复：改调 cents 版（读到的 value 是分），缓存存分原值，
+                    // 渲染在 getCoinsCached 的 CoinsFormat.displayCents 一处完成。
+                    DatabaseManager.CoinsCentsRead read =
+                            plugin.getDatabaseManager().getCoinsEarnedCentsWithStatus(playerId);
                     value = read.readFailed() ? null : read.value();
                 } catch (RuntimeException e) {
                     // 连接层运行期异常（重连失败等）：保持未知，等退避后重试。
@@ -1267,7 +1274,7 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
      *
      * <p><b>失败口径</b>（与金币刻意不同，见下方理由）：失败落
      * {@code value = null} + {@link #RANK_RETRY_TTL_MILLIS} 退避，<b>并记一次 WARNING</b>。
-     * 金币那条路径不记日志是因为 {@code DatabaseManager.getCoinsEarnedWithStatus} 内部
+     * 金币那条路径不记日志是因为 {@code DatabaseManager.getCoinsEarnedCentsWithStatus} 内部
      * 已经按行记过；而名次的<b>读失败</b>（三态 {@code readFailed}）本身没有旁路日志，
      * 静默的话服主永远看不到「计分板名次一直是空」的原因。频率是「每玩家每 15s 最多一条」
      * （失败会写退避条目，期间不再排队），不会刷屏。

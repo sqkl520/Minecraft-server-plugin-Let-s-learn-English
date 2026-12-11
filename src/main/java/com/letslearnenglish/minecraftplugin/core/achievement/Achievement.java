@@ -144,13 +144,17 @@ public enum Achievement {
     ),
 
     // §2.6 前置描述改写（前置判定收口在 AchievementManager.meetsPrerequisites）
+    // D6 修复：金币流水改存「分」后，target 一并换算为分（500 元 = 50_000 分、
+    // 5000 元 = 500_000 分）——判定（getCoinsEarnedCents 与 target 直接比较）与
+    // 进度（读侧 /100 整除回元）两处共用本 target，单位必须一致。双语描述文本
+    // 保持「元」语义不动（玩家看到的是 500 金币，不是 50000 分）。
     COINS_500(
             "coins_500",
             "小有积蓄",
             "Saver",
             "累计获得 500 金币（要求累计答题 ≥50），知识就是财富！",
             "Earn 500 coins total (requires 50+ answers) — knowledge is wealth!",
-            AchievementCategory.ECONOMY, ProgressSource.COINS_EARNED, 500
+            AchievementCategory.ECONOMY, ProgressSource.COINS_EARNED, 50_000
     ),
 
     // §2.6 前置描述改写（前置判定收口在 AchievementManager.meetsPrerequisites）
@@ -160,7 +164,7 @@ public enum Achievement {
             "Fortune",
             "累计获得 5000 金币（需先解锁「单词达人」），你的金库已经满满当当！",
             "Earn 5000 coins total (requires unlocking \"Word Master\" first) — your treasury is overflowing!",
-            AchievementCategory.ECONOMY, ProgressSource.COINS_EARNED, 5000
+            AchievementCategory.ECONOMY, ProgressSource.COINS_EARNED, 500_000
     ),
 
     AI_CHAT_10(

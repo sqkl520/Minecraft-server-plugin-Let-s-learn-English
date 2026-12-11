@@ -83,7 +83,7 @@ import com.letslearnenglish.minecraftplugin.util.MessageUtil;
  *   <tr><td>R22-D1</td><td>HIGH</td><td><b>LOW</b>（纯性能，取值不变）</td>
  *       <td>修：把 PlayerStats 读取收敛到真正需要它的 6 个占位符</td></tr>
  *   <tr><td>R22-D2</td><td>HIGH</td><td><b>MEDIUM</b></td>
- *       <td>修：加 {@code getCoinsEarnedWithStatus} 两态变体，只给 PAPI 用</td></tr>
+ *       <td>修：加 {@code getCoinsEarnedCentsWithStatus} 两态变体（现为 {@code CoinsCentsRead}，值单位为分），只给 PAPI 用</td></tr>
  *   <tr><td>R22-D3</td><td>MEDIUM</td><td><b>MEDIUM</b>（认可）</td>
  *       <td>修：{@code longest_streak} 进 RESULTS_GATED</td></tr>
  *   <tr><td>R22-D5</td><td>LOW</td><td>LOW（认可）</td>
@@ -446,7 +446,7 @@ class LLEPapiExpansionTest {
     @DisplayName("B2：异步补读回来后 → 真值；首轮仍是空串（不阻塞）")
     void coinsValueAppearsAfterAsyncLoad() {
         runInline = true;
-        when(db.getCoinsEarnedWithStatus(TARGET_ID)).thenReturn(DatabaseManager.CoinsEarnedRead.present(42L));
+        when(db.getCoinsEarnedCentsWithStatus(TARGET_ID)).thenReturn(DatabaseManager.CoinsCentsRead.presentCents(4200L));
 
         assertEquals("", self("coins_earned"), "首轮不阻塞：排任务后立刻返回空串");
         assertEquals("42", self("coins_earned"), "补读完成后下一次刷新拿到真值");
@@ -459,7 +459,7 @@ class LLEPapiExpansionTest {
     @DisplayName("B3：命中后不再重复排任务（每玩家每分钟最多一次异步读）")
     void coinsHitDoesNotReschedule() {
         runInline = true;
-        when(db.getCoinsEarnedWithStatus(TARGET_ID)).thenReturn(DatabaseManager.CoinsEarnedRead.present(42L));
+        when(db.getCoinsEarnedCentsWithStatus(TARGET_ID)).thenReturn(DatabaseManager.CoinsCentsRead.presentCents(4200L));
 
         self("coins_earned");
         self("coins_earned");
@@ -471,7 +471,7 @@ class LLEPapiExpansionTest {
     @Test
     @DisplayName("B4：在途窗口去重 —— 补读未完成前连打多次只排一次")
     void coinsInFlightWindowDeduplicates() {
-        when(db.getCoinsEarnedWithStatus(TARGET_ID)).thenReturn(DatabaseManager.CoinsEarnedRead.present(42L));
+        when(db.getCoinsEarnedCentsWithStatus(TARGET_ID)).thenReturn(DatabaseManager.CoinsCentsRead.presentCents(4200L));
 
         assertEquals("", self("coins_earned"));
         assertEquals("", self("coins_earned"));
@@ -484,7 +484,7 @@ class LLEPapiExpansionTest {
     @DisplayName("B5：读失败落退避，且绝不把失败折成 0")
     void coinsFailureBacksOffWithoutFakingZero() {
         runInline = true;
-        when(db.getCoinsEarnedWithStatus(TARGET_ID)).thenThrow(new IllegalStateException("db down"));
+        when(db.getCoinsEarnedCentsWithStatus(TARGET_ID)).thenThrow(new IllegalStateException("db down"));
 
         assertEquals("", self("coins_earned"), "失败 = 未知 = 空串");
         assertEquals("", self("coins_earned"), "15s 退避窗口内仍是未知，不是 0");
@@ -496,8 +496,8 @@ class LLEPapiExpansionTest {
     @DisplayName("B5b：三态读失败 → 空串 + 15s 退避（R22-D2 已修）")
     void dbReadFailureMustNotRenderZero() {
         runInline = true;
-        when(db.getCoinsEarnedWithStatus(TARGET_ID))
-                .thenReturn(DatabaseManager.CoinsEarnedRead.FAILED);
+        when(db.getCoinsEarnedCentsWithStatus(TARGET_ID))
+                .thenReturn(DatabaseManager.CoinsCentsRead.FAILED);
 
         assertEquals("", self("coins_earned"), "读失败 = 未知 = 空串（不是 \"0\"）");
         assertEquals("", self("coins_earned"),
@@ -513,8 +513,8 @@ class LLEPapiExpansionTest {
         runInline = true;
 
         // ① 读失败 → CoinsEntry 必须是「null 值 + 15s 退避」，不是「60s 确认值」。
-        when(db.getCoinsEarnedWithStatus(TARGET_ID))
-                .thenReturn(DatabaseManager.CoinsEarnedRead.FAILED);
+        when(db.getCoinsEarnedCentsWithStatus(TARGET_ID))
+                .thenReturn(DatabaseManager.CoinsCentsRead.FAILED);
         self("coins_earned");
         assertTrue(coinsEntryTtlRemaining(TARGET_ID) <= 15_000L,
                 "读失败后缓存条目的 TTL 必须落在 15s 退避窗口内，实际剩余 "
@@ -526,8 +526,8 @@ class LLEPapiExpansionTest {
 
         // ② 确认的 0 → 必须是「Long 0 + 60s」，绝不能也变成空串。
         Player fresh = onlinePlayer(OTHER_ID);
-        when(db.getCoinsEarnedWithStatus(OTHER_ID))
-                .thenReturn(DatabaseManager.CoinsEarnedRead.present(0L));
+        when(db.getCoinsEarnedCentsWithStatus(OTHER_ID))
+                .thenReturn(DatabaseManager.CoinsCentsRead.presentCents(0L));
         expansion.onPlaceholderRequest(fresh, fresh, "coins_earned");
         assertEquals("0", expansion.onPlaceholderRequest(fresh, fresh, "coins_earned"),
                 "真 0 必须显示 \"0\" —— 三态修复不能把「确实赚了 0 枚」也吞成空串");
@@ -545,8 +545,8 @@ class LLEPapiExpansionTest {
     @DisplayName("B6：金币缓存按 UUID 分键 —— 张三的钱不会显示给李四")
     void coinsCacheIsKeyedPerPlayer() {
         runInline = true;
-        when(db.getCoinsEarnedWithStatus(TARGET_ID)).thenReturn(DatabaseManager.CoinsEarnedRead.present(42L));
-        when(db.getCoinsEarnedWithStatus(OTHER_ID)).thenReturn(DatabaseManager.CoinsEarnedRead.present(777L));
+        when(db.getCoinsEarnedCentsWithStatus(TARGET_ID)).thenReturn(DatabaseManager.CoinsCentsRead.presentCents(4200L));
+        when(db.getCoinsEarnedCentsWithStatus(OTHER_ID)).thenReturn(DatabaseManager.CoinsCentsRead.presentCents(77700L));
 
         self("coins_earned");
         assertEquals("42", self("coins_earned"));
@@ -580,7 +580,7 @@ class LLEPapiExpansionTest {
     @DisplayName("B9：coins_earned 不进 30s 外层缓存（否则首轮暂态空串被冻 30 秒）")
     void coinsEarnedIsNotFrozenByOuterCache() {
         runInline = true;
-        when(db.getCoinsEarnedWithStatus(TARGET_ID)).thenReturn(DatabaseManager.CoinsEarnedRead.present(42L));
+        when(db.getCoinsEarnedCentsWithStatus(TARGET_ID)).thenReturn(DatabaseManager.CoinsCentsRead.presentCents(4200L));
 
         self("coins_earned");
         self("coins_earned");
@@ -592,8 +592,8 @@ class LLEPapiExpansionTest {
     @DisplayName("B10：coins_earned 路径不再同步调用 getPlayerStats（R22-D1 已修）")
     void coinsPathDoesNotReadPlayerStats() {
         runInline = true;
-        when(db.getCoinsEarnedWithStatus(TARGET_ID))
-                .thenReturn(DatabaseManager.CoinsEarnedRead.present(42L));
+        when(db.getCoinsEarnedCentsWithStatus(TARGET_ID))
+                .thenReturn(DatabaseManager.CoinsCentsRead.presentCents(4200L));
         self("coins_earned");
         // R22-D1 修复前：resolveRequest 在 switch 之前<b>无条件</b>调 getPlayerStats，
         // 而它 cache miss 时会同步 loadPlayerData（两条 SELECT + difficult_words）并抢
@@ -639,7 +639,7 @@ class LLEPapiExpansionTest {
     @Test
     @DisplayName("B11：在途哨兵过期后重新获得补读权（1s 窗口）")
     void coinsSentinelExpiryReschedules() throws Exception {
-        when(db.getCoinsEarnedWithStatus(TARGET_ID)).thenReturn(DatabaseManager.CoinsEarnedRead.present(42L));
+        when(db.getCoinsEarnedCentsWithStatus(TARGET_ID)).thenReturn(DatabaseManager.CoinsCentsRead.presentCents(4200L));
 
         assertEquals("", self("coins_earned"));
         assertEquals("", self("coins_earned"));
@@ -655,7 +655,7 @@ class LLEPapiExpansionTest {
     @DisplayName("B12：金币条目超上限后被淘汰，不会无限增长")
     void coinsCacheEvictsBeyondCap() {
         runInline = true;
-        when(db.getCoinsEarnedWithStatus(any(UUID.class))).thenReturn(DatabaseManager.CoinsEarnedRead.present(1L));
+        when(db.getCoinsEarnedCentsWithStatus(any(UUID.class))).thenReturn(DatabaseManager.CoinsCentsRead.presentCents(100L));
 
         for (int i = 0; i < 2_100; i++) {
             Player p = onlinePlayer(new UUID(0xC0FFEEL, i));
@@ -1126,7 +1126,7 @@ class LLEPapiExpansionTest {
     @Test
     @DisplayName("E12：drainAsync 能把挂起的补读跑完（调度器夹具自检）")
     void asyncFixtureSelfCheck() {
-        when(db.getCoinsEarnedWithStatus(TARGET_ID)).thenReturn(DatabaseManager.CoinsEarnedRead.present(42L));
+        when(db.getCoinsEarnedCentsWithStatus(TARGET_ID)).thenReturn(DatabaseManager.CoinsCentsRead.presentCents(4200L));
         assertEquals("", self("coins_earned"));
         assertEquals(1, asyncTasks.size());
         drainAsync();

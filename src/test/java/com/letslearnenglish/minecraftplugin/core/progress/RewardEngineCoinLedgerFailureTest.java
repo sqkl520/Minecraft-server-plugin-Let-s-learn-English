@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyDouble;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -35,7 +36,7 @@ import com.letslearnenglish.minecraftplugin.data.DatabaseManager;
 import com.letslearnenglish.minecraftplugin.util.MessageUtil;
 
 /**
- * R11：{@code RewardEngine} 对 {@code recordCoinsEarned} / {@code recordCoinsSpent} 的
+ * R11：{@code RewardEngine} 对 {@code recordCoinsEarnedCents} / {@code recordCoinsSpentCents} 的
  * <b>消费侧</b>语义。
  *
  * <h2>为什么这一组必须单独存在</h2>
@@ -145,7 +146,7 @@ class RewardEngineCoinLedgerFailureTest {
         void ledgerFailureDoesNotChangePaidAmount() {
             when(economy.depositPlayer(any(Player.class), anyDouble()))
                     .thenReturn(new EconomyResponse(10.0, 0.0, EconomyResponse.ResponseType.SUCCESS, null));
-            when(databaseManager.recordCoinsEarned(PLAYER_ID, 10.0)).thenReturn(false);
+            when(databaseManager.recordCoinsEarnedCents(PLAYER_ID, 1000L)).thenReturn(false);
 
             double paid = engine.depositCappedReward(player, 10.0);
 
@@ -164,7 +165,7 @@ class RewardEngineCoinLedgerFailureTest {
         void ledgerRuntimeExceptionDoesNotEscape() {
             when(economy.depositPlayer(any(Player.class), anyDouble()))
                     .thenReturn(new EconomyResponse(10.0, 0.0, EconomyResponse.ResponseType.SUCCESS, null));
-            when(databaseManager.recordCoinsEarned(PLAYER_ID, 10.0))
+            when(databaseManager.recordCoinsEarnedCents(PLAYER_ID, 1000L))
                     .thenThrow(new IllegalStateException("db gone"));
 
             double paid = engine.depositCappedReward(player, 10.0);
@@ -180,7 +181,7 @@ class RewardEngineCoinLedgerFailureTest {
         void ledgerSuccessIsQuiet() {
             when(economy.depositPlayer(any(Player.class), anyDouble()))
                     .thenReturn(new EconomyResponse(10.0, 0.0, EconomyResponse.ResponseType.SUCCESS, null));
-            when(databaseManager.recordCoinsEarned(PLAYER_ID, 10.0)).thenReturn(true);
+            when(databaseManager.recordCoinsEarnedCents(PLAYER_ID, 1000L)).thenReturn(true);
 
             assertEquals(10.0, engine.depositCappedReward(player, 10.0), 0.0001);
             assertFalse(handler.hasWarning(),
@@ -192,7 +193,7 @@ class RewardEngineCoinLedgerFailureTest {
         void loggerFailureDoesNotBreakPayout() {
             when(economy.depositPlayer(any(Player.class), anyDouble()))
                     .thenReturn(new EconomyResponse(10.0, 0.0, EconomyResponse.ResponseType.SUCCESS, null));
-            when(databaseManager.recordCoinsEarned(PLAYER_ID, 10.0)).thenReturn(false);
+            when(databaseManager.recordCoinsEarnedCents(PLAYER_ID, 1000L)).thenReturn(false);
             // 极端形态：日志门面自己坏了（DI 半初始化 / 关服收尾 / 单测未铺桩）。
             when(plugin.getLogger()).thenThrow(new IllegalStateException("logger broken"));
 
@@ -207,7 +208,7 @@ class RewardEngineCoinLedgerFailureTest {
                     .thenReturn(new EconomyResponse(0.0, 10.0, EconomyResponse.ResponseType.FAILURE, "nope"));
 
             assertEquals(0.0, engine.depositCappedReward(player, 10.0), 0.0001);
-            verify(databaseManager, never()).recordCoinsEarned(any(UUID.class), anyDouble());
+            verify(databaseManager, never()).recordCoinsEarnedCents(any(UUID.class), anyLong());
             // Vault 分支自己也记一条 WARNING（"Failed to deposit ..."），那是转账失败的现场，
             // 不是流水失败 —— 所以这里断言的是「没有流水失败日志」，不是「没有任何 WARNING」。
             assertFalse(handler.describe().contains("record coin"),
@@ -221,7 +222,7 @@ class RewardEngineCoinLedgerFailureTest {
     // ==================================================================
 
     @Nested
-    @DisplayName("其余五处发币入口：recordCoinsEarned/Spent 的 false 必须被看见")
+    @DisplayName("其余五处发币入口：recordCoinsEarnedCents/SpentCents 的 false 必须被看见")
     class OtherRewardEntryPoints {
 
         @Test
@@ -229,13 +230,13 @@ class RewardEngineCoinLedgerFailureTest {
         void correctAnswerLedgerFailureIsLogged() {
             when(economy.depositPlayer(any(Player.class), anyDouble()))
                     .thenReturn(new EconomyResponse(10.0, 0.0, EconomyResponse.ResponseType.SUCCESS, null));
-            when(databaseManager.recordCoinsEarned(PLAYER_ID, 10.0)).thenReturn(false);
+            when(databaseManager.recordCoinsEarnedCents(PLAYER_ID, 1000L)).thenReturn(false);
 
             engine.giveMoneyForCorrectAnswer(player, 1.0, null);
 
             assertTrue(handler.hasWarning(),
                     "答题发币的流水写失败必须可见喵：" + handler.describe());
-            verify(databaseManager).recordCoinsEarned(PLAYER_ID, 10.0);
+            verify(databaseManager).recordCoinsEarnedCents(PLAYER_ID, 1000L);
         }
 
         @Test
@@ -243,7 +244,7 @@ class RewardEngineCoinLedgerFailureTest {
         void sessionCompleteLedgerFailureIsLogged() {
             when(economy.depositPlayer(any(Player.class), anyDouble()))
                     .thenReturn(new EconomyResponse(75.0, 0.0, EconomyResponse.ResponseType.SUCCESS, null));
-            when(databaseManager.recordCoinsEarned(PLAYER_ID, 75.0)).thenReturn(false);
+            when(databaseManager.recordCoinsEarnedCents(PLAYER_ID, 7500L)).thenReturn(false);
 
             engine.giveSessionCompleteMoneyReward(player, 5);
 
@@ -256,7 +257,7 @@ class RewardEngineCoinLedgerFailureTest {
         void reviewCorrectLedgerFailureIsLogged() {
             when(economy.depositPlayer(any(Player.class), anyDouble()))
                     .thenReturn(new EconomyResponse(12.0, 0.0, EconomyResponse.ResponseType.SUCCESS, null));
-            when(databaseManager.recordCoinsEarned(any(UUID.class), anyDouble())).thenReturn(false);
+            when(databaseManager.recordCoinsEarnedCents(any(UUID.class), anyLong())).thenReturn(false);
 
             engine.giveMoneyForReviewCorrect(player, 1.0, null);
 
@@ -269,7 +270,7 @@ class RewardEngineCoinLedgerFailureTest {
         void reviewPenaltyLedgerFailureIsLogged() {
             when(economy.withdrawPlayer(any(Player.class), anyDouble()))
                     .thenReturn(new EconomyResponse(0.0, 5.0, EconomyResponse.ResponseType.SUCCESS, null));
-            when(databaseManager.recordCoinsSpent(PLAYER_ID, 5.0)).thenReturn(false);
+            when(databaseManager.recordCoinsSpentCents(PLAYER_ID, 500L)).thenReturn(false);
 
             engine.giveMoneyForReviewIncorrect(player);
 
@@ -277,7 +278,7 @@ class RewardEngineCoinLedgerFailureTest {
                     "复习扣钱的流水写失败必须可见喵：" + handler.describe());
             assertTrue(handler.describe().contains("spent"),
                     "SPENT 方向的日志必须写 spent（否则排查时看不出方向）喵：" + handler.describe());
-            verify(databaseManager).recordCoinsSpent(PLAYER_ID, 5.0);
+            verify(databaseManager).recordCoinsSpentCents(PLAYER_ID, 500L);
         }
 
         @Test
@@ -285,7 +286,7 @@ class RewardEngineCoinLedgerFailureTest {
         void stoppedSessionPartialLedgerFailureIsLogged() {
             when(economy.depositPlayer(any(Player.class), anyDouble()))
                     .thenReturn(new EconomyResponse(30.0, 0.0, EconomyResponse.ResponseType.SUCCESS, null));
-            when(databaseManager.recordCoinsEarned(any(UUID.class), anyDouble())).thenReturn(false);
+            when(databaseManager.recordCoinsEarnedCents(any(UUID.class), anyLong())).thenReturn(false);
 
             // STOPPED_MIN_ANSWERS_FOR_REWARD=1、STOPPED_FULL_REWARD_RATIO=0.5：
             // answered=2 / total=10 → ratio 0.2，低于全额门、高于零奖励门 → 走 partial 分支。

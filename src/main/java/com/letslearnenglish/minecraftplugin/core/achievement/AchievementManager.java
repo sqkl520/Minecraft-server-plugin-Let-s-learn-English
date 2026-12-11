@@ -558,9 +558,12 @@ public class AchievementManager {
         // 先 recordSession（R-30）后判定——review_words 与 COUNT(DISTINCT) 自动吃到今天。
         checkReviewStreak(playerId);
         checkStudyDays(playerId);
-        long totalCoins = plugin.getDatabaseManager().getCoinsEarned(playerId);
-        if (totalCoins >= 500) tryUnlock(playerId, Achievement.COINS_500);
-        if (totalCoins >= 5000) tryUnlock(playerId, Achievement.COINS_5000);
+        // D6 修复：读的是分（1 元 = 100 分），目标值（Achievement.COINS_500.target）
+        // 也已换成同单位的分（50_000 / 500_000）——分界精确到分，49999 分不解锁、
+        // 50000 分解锁。
+        long totalCoinsCents = plugin.getDatabaseManager().getCoinsEarnedCents(playerId);
+        if (totalCoinsCents >= Achievement.COINS_500.getTarget()) tryUnlock(playerId, Achievement.COINS_500);
+        if (totalCoinsCents >= Achievement.COINS_5000.getTarget()) tryUnlock(playerId, Achievement.COINS_5000);
     }
 
     /**
@@ -741,10 +744,14 @@ public class AchievementManager {
                         current = stats.getTotalSessions();
                     }
                     case COINS_EARNED -> {
+                        // D6 修复：库内是分，成就墙进度保持「元」口径（玩家可见进度
+                        // 观感零变化：499 元 → 49900 分，/100 整除回 499 后与 target 500 比较）。
+                        // 先 /100 再进 int：分值最大可到 Long 量级，直接 cast 会溢出。
                         if (coinsEarned < 0) {
-                            coinsEarned = plugin.getDatabaseManager().getCoinsEarned(targetId);
+                            coinsEarned = plugin.getDatabaseManager().getCoinsEarnedCents(targetId);
                         }
-                        current = (int) Math.min(Integer.MAX_VALUE, coinsEarned);
+                        long coinsInYuan = coinsEarned / 100;
+                        current = (int) Math.min(Integer.MAX_VALUE, coinsInYuan);
                     }
                     case CONVERSATIONS -> current = playerDataStore.getConversationCount(targetId);
                     case DAILY_STREAK -> {
@@ -777,7 +784,15 @@ public class AchievementManager {
             } catch (Exception e) {
                 current = 0;
             }
-            snapshot.put(a, new int[]{current, a.getTarget()});
+            // D6 修复：金币成就的 target 在 enum 里是「分」（与判定同单位），而本快照的
+            // current 上面已 /100 整除回「元」——玩家可见进度保持元口径（观感零变化）。
+            // 因此金币两行的 target 也要 /100 回元，否则进度条会出现「current 499 /
+            // target 50000」的单位错位。其余成就的 target 本来就是计数单位，原样透传。
+            int target = a.getTarget();
+            if (a.getProgressSource() == Achievement.ProgressSource.COINS_EARNED) {
+                target = target / 100;
+            }
+            snapshot.put(a, new int[]{current, target});
         }
         return snapshot;
     }

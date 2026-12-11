@@ -12,6 +12,12 @@ CREATE TABLE IF NOT EXISTS {prefix}player_data (
     total_words_learned INT DEFAULT 0,
     total_sessions INT DEFAULT 0,
     total_score BIGINT DEFAULT 0,
+    -- 金币流水的「分」存储列（D6 修复）：发币点把 Vault 实付的同一分值写进
+    -- *_cents 列（1 元 = 100 分），读写全部走新列；显示层 CoinsFormat.displayCents 换元。
+    total_coins_earned_cents BIGINT DEFAULT 0,
+    total_coins_spent_cents BIGINT DEFAULT 0,
+    -- 旧「元」列：自一次性迁移（prefix_meta.coin_ledger_cents_v1 = done）完成起冻结，
+    -- 全仓无写入者，存量值仅供迁移回填作源。保留列定义不删（数据永不删原则）。
     total_coins_earned BIGINT DEFAULT 0,
     total_coins_spent BIGINT DEFAULT 0,
     conversation_count INT DEFAULT 0,
@@ -362,13 +368,26 @@ CREATE INDEX IF NOT EXISTS {prefix}idx_class_members_uuid ON {prefix}class_membe
 CREATE INDEX IF NOT EXISTS {prefix}idx_player_data_name ON {prefix}player_data(player_name);
 
 -- 性能：player_data 排行榜列索引 —— 广场/排行榜按 total_score、
--- total_coins_earned、total_words_learned、longest_streak 做 ORDER BY ... DESC LIMIT n，
+-- total_coins_earned_cents、total_words_learned、longest_streak 做 ORDER BY ... DESC LIMIT n，
 -- 无索引即全表扫 + 排序。升序定义即可（SQLite / MySQL 8 均反向扫描满足 DESC）。
--- 运行时由 DatabaseManager.createIndexIfMissing 兼容建立，此处为文档镜像。
+-- idx_player_data_coins 自 D6 分存储改造起改指 cents 列（getTopCoins 的 SELECT/ORDER BY
+-- 已换列；旧元列冻结后留在元列上的索引是死索引）。运行时由
+-- DatabaseManager.createIndexIfMissing 兼容建立，此处为文档镜像。注意：1.0.7-r3 升级库上
+-- 该索引已按旧名建在冻结元列上，createIndexIfMissing 按名判重会跳过 —— 由
+-- rebuildPlayerCoinsIndexIfStale 检测「同名索引仍指元列」后删旧建新（见该方法 javadoc）。
 CREATE INDEX IF NOT EXISTS {prefix}idx_player_data_score ON {prefix}player_data(total_score);
-CREATE INDEX IF NOT EXISTS {prefix}idx_player_data_coins ON {prefix}player_data(total_coins_earned);
+CREATE INDEX IF NOT EXISTS {prefix}idx_player_data_coins ON {prefix}player_data(total_coins_earned_cents);
 CREATE INDEX IF NOT EXISTS {prefix}idx_player_data_words ON {prefix}player_data(total_words_learned);
 CREATE INDEX IF NOT EXISTS {prefix}idx_player_data_streak ON {prefix}player_data(longest_streak);
+
+-- 金币分迁移的元数据表（D6 修复）：DatabaseManager.ensureCoinCentsMigration 用
+-- coin_ledger_cents_v1 = done 标记「元 → 分」一次性换算是否已完成。标记行不可手工删除
+-- （删则下次启动全表重放，把迁移后的增量抹回冻结元值 ×100）。
+CREATE TABLE IF NOT EXISTS {prefix}prefix_meta (
+    k VARCHAR(64) PRIMARY KEY,
+    v VARCHAR(255),
+    updated_at BIGINT
+);
 
 -- R-48：广场/名次的过滤+排序列复合索引。三条查询（countActiveSquareEntries /
 -- getActiveSquareEntries 阶段 1 / getAuthoritativeRank）形状相同：

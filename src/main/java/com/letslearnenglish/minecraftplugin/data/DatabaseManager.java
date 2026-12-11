@@ -81,6 +81,16 @@ public class DatabaseManager {
     private volatile boolean shuttingDown = false;
 
     // ------------------------------------------------------------------
+    //  金币流水「分」存储迁移（D6 修复）：标记键统一为常量，禁止在
+    //  源码/测试里散落 magic string（简报 forbidden 第 9 条）。
+    // ------------------------------------------------------------------
+
+    /** {@code prefix_meta} 里金币分迁移标记的键名。 */
+    public static final String COIN_CENTS_MIGRATION_KEY = "coin_ledger_cents_v1";
+    /** 迁移标记的 done 值（重放闸门的开关状态，见 {@link #ensureCoinCentsMigration}）。 */
+    public static final String COIN_CENTS_MIGRATION_DONE = "done";
+
+    // ------------------------------------------------------------------
     //  决斗写侧幂等化：recordDuelResult 的有界重试面
     //  （缺陷：写失败只记 WARNING，一次失败 = 永久丢一场胜场，且无返回值不可判）
     // ------------------------------------------------------------------
@@ -591,8 +601,15 @@ public class DatabaseManager {
                         "  total_words_learned INT DEFAULT 0," +
                         "  total_sessions INT DEFAULT 0," +
                         "  total_score BIGINT DEFAULT 0," +
+                        // 金币流水自 D6 修复起以「分」为单位存储（1 元 = 100 分）：
+                        // 发币点把 Vault 实付的同一分值写进 *_cents 列，读写全部走新列。
+                        // 下面两个旧元列（total_coins_earned / total_coins_spent）自迁移完成
+                        // 起冻结（见 ensureCoinCentsMigration 的 javadoc）：保留列定义与存量
+                        // 值，全仓不再有任何写入者，仅供迁移回填作源。
                         "  total_coins_earned BIGINT DEFAULT 0," +
                         "  total_coins_spent BIGINT DEFAULT 0," +
+                        "  total_coins_earned_cents BIGINT DEFAULT 0," +
+                        "  total_coins_spent_cents BIGINT DEFAULT 0," +
                         "  conversation_count INT DEFAULT 0," +
                         "  onboarding_step INT DEFAULT 0," +
                         "  wrong_book_cleared INT DEFAULT 0," +
@@ -616,6 +633,9 @@ public class DatabaseManager {
 
         addColumnIfMissing(tablePrefix + "player_data", "total_coins_earned", "BIGINT DEFAULT 0");
         addColumnIfMissing(tablePrefix + "player_data", "total_coins_spent", "BIGINT DEFAULT 0");
+        // 金币流水的「分」存储列（D6 修复）。老库由本调用补列，迁移见 ensureCoinCentsMigration。
+        addColumnIfMissing(tablePrefix + "player_data", "total_coins_earned_cents", "BIGINT DEFAULT 0");
+        addColumnIfMissing(tablePrefix + "player_data", "total_coins_spent_cents", "BIGINT DEFAULT 0");
         // R-28：AI 对话累计次数落盘列（供 AI_CHAT_10/50 成就重启后仍可判定）
         addColumnIfMissing(tablePrefix + "player_data", "conversation_count", "INT DEFAULT 0");
         // Phase 3 S-A：引导进度列（0=未开始，单调递增到 3=完结）
@@ -1059,14 +1079,16 @@ public class DatabaseManager {
 
         // 性能：player_data 排行榜列索引 —— 广场/排行榜三个查询
         // （getActiveSquareEntries/getRankedPlayers 的 total_score，getTopCoins 的
-        // total_coins_earned，getTopWordsLearned 的 total_words_learned，getTopCombo 的
+        // total_coins_earned_cents，getTopWordsLearned 的 total_words_learned，getTopCombo 的
         // longest_streak）都靠 ORDER BY ... DESC LIMIT n，无索引即全表扫 + 排序
         // （10 万行实测约 315ms，有索引约 0.65ms）。索引一律升序定义：SQLite 与
         // MySQL 8 都能反向扫描满足 DESC，避免 DESC 索引的兼容性差异。
+        // 注意 idx_player_data_coins 自 D6 分存储改造起改指 cents 列（getTopCoins 的
+        // SELECT/ORDER BY 已换列）——旧列已冻结，索引留在元列上会变成死索引。
         createIndexIfMissing("idx_player_data_score",
                 "player_data(total_score)");
         createIndexIfMissing("idx_player_data_coins",
-                "player_data(total_coins_earned)");
+                "player_data(total_coins_earned_cents)");
         createIndexIfMissing("idx_player_data_words",
                 "player_data(total_words_learned)");
         createIndexIfMissing("idx_player_data_streak",
@@ -1097,6 +1119,247 @@ public class DatabaseManager {
         // 所以这里只加这一条，<b>不要</b>再加 idx_player_data_answered。
         createIndexIfMissing("idx_player_data_score_answered",
                 "player_data(total_score, answered_count)");
+
+        // 金币流水「分」存储的一次性迁移（D6 修复）。必须放在 createTables() 的<b>最末</b>：
+        // 迁移要读冻结的元列并写 cents 列，两者此时都已确保存在；同时它先于任何业务
+        // 写侧（initialize 返回之前完成），保证「首次启动即完成换算」——迁移后写进的
+        // 增量已经是分，不会被重放二次缩放。
+        ensureCoinCentsMigration();
+        // 迁移完成后处理升级库上的旧金币榜索引（见方法 javadoc：1.0.7-r3 起该索引就建在
+        // 冻结的元列上，createIndexIfMissing 按名判重对它 no-op，必须显式删旧建新）。
+        rebuildPlayerCoinsIndexIfStale();
+    }
+
+    /**
+     * 迁移标记行所在的元数据表（{@code prefix_meta}）：{@code k VARCHAR(64) PRIMARY KEY,
+     * v VARCHAR(255), updated_at BIGINT}。三方言通用 DDL，与 schema.sql 镜像。
+     */
+    private void createPrefixMetaTable() throws SQLException {
+        executeUpdate(
+                "CREATE TABLE IF NOT EXISTS " + tablePrefix + "prefix_meta (" +
+                        "  k VARCHAR(64) PRIMARY KEY," +
+                        "  v VARCHAR(255)," +
+                        "  updated_at BIGINT" +
+                        ")"
+        );
+    }
+
+    /**
+     * D6 修复：金币流水从「元」改存「分」的一次性迁移。
+     *
+     * <h2>语义</h2>
+     * <p>把每个玩家的 {@code total_coins_earned} / {@code total_coins_spent}（元，BIGINT）
+     * 乘 100 回填到 {@code total_coins_earned_cents} / {@code total_coins_spent_cents}，
+     * 然后在 {@code prefix_meta} 里写下 {@code coin_ledger_cents_v1 = done} 标记。
+     * 迁移完成后，旧元列<b>永久冻结</b>：全仓再无任何写入者（写侧白名单只认 cents 列名），
+     * 存量值仅供本迁移回填作源。
+     *
+     * <h2>为什么用 meta 行而不是「列刚补出来」判断</h2>
+     * <p>{@code addColumnIfMissing} 的「本次真补了列」信号在重复启动时不再置位，而
+     * 「补列 + 回填」必须原子地绑定一次；用全局标记行是唯一能把「迁移已做过」这个事实
+     * 持久化的办法（先例：{@code backfillAnsweredCount} 靠 SQL 自身的 WHERE 幂等，
+     * 但乘 100 这种<b>换算</b>重放就会翻倍，必须靠标记挡住）。
+     *
+     * <h2>重放安全性</h2>
+     * <ul>
+     *   <li>标记为 {@code done} 时直接返回，绝不重跑 UPDATE —— 否则已迁移的 cents 值
+     *       会被再乘一次 100（全服金币凭空 ×100²）；</li>
+     *   <li>回填源列已冻结，对「迁移后又写了增量」的行重放数学上无害（元列不再变化，
+     *       增量只落在 cents 列），但前提是<b>标记行不可手工删除</b>：删掉它再重启会触发
+     *       一次全表重放，把迁移后的增量抹回「冻结元值 ×100」。这是运维红线，
+     *       已写入 CHANGELOG 的部署说明；</li>
+     *   <li>MySQL 双服并发首迁：第二个实例的 INSERT 撞 PRIMARY KEY 阻塞在等待锁上，
+     *       大表迁移超过 {@code innodb_lock_wait_timeout}（默认 50s）会超时报错 ——
+     *       走下方 SQLException 分支 fail-closed，重启再试（真实 MySQL 行为仓内无 CI，
+     *       以 {@code DailyCapCrossServerTest} 的双 DatabaseManager 同 SQLite 文件作
+     *       部分等价验证）。</li>
+     * </ul>
+     *
+     * <h2>失败方向（fail-closed）</h2>
+     * <p>任何 SQLException：rollback + SEVERE + 上抛，沿 {@link #initialize} 的既有 catch
+     * 让启动失败。绝不「迁移失败就当没迁移继续跑」——那时元值会被读侧当成分读
+     * （老玩家 250 元显示成 250 分 = 2.5 元），是比启动失败严重得多的静默数据损坏。
+     */
+    private void ensureCoinCentsMigration() throws SQLException {
+        synchronized (connectionLock) {
+            createPrefixMetaTable();
+            Connection conn = getConnection();
+            conn.setAutoCommit(false);
+            try {
+                // 1) 抢占式登记迁移标记。两方言分支与既有 UPSERT 风格一致；
+                //    双服并发首迁时后到者撞 PRIMARY KEY 阻塞等锁（见上方 javadoc）。
+                String insertMeta = "INSERT INTO " + tablePrefix + "prefix_meta (k, v, updated_at)"
+                        + " VALUES ('" + COIN_CENTS_MIGRATION_KEY + "', 'pending', "
+                        + System.currentTimeMillis() + ") "
+                        + (isSQLite()
+                        ? "ON CONFLICT(k) DO NOTHING"
+                        : "ON DUPLICATE KEY UPDATE k = k");
+                try (PreparedStatement stmt = conn.prepareStatement(insertMeta)) {
+                    stmt.executeUpdate();
+                }
+
+                // 2) 读标记：done → 提交后直接返回（幂等重启路径）。
+                boolean done = false;
+                String selectMeta = "SELECT v FROM " + tablePrefix + "prefix_meta WHERE k = ?";
+                try (PreparedStatement stmt = conn.prepareStatement(selectMeta)) {
+                    stmt.setString(1, COIN_CENTS_MIGRATION_KEY);
+                    try (ResultSet rs = stmt.executeQuery()) {
+                        done = rs.next() && COIN_CENTS_MIGRATION_DONE.equals(rs.getString(1));
+                    }
+                }
+                if (done) {
+                    conn.commit();
+                    return;
+                }
+
+                // 3) 全表回填：元值 ×100（COALESCE 防 NULL；无 WHERE —— 源列已冻结，
+                //    对未增量行重放数学无害，见 javadoc 的重放安全性）。
+                String backfill = "UPDATE " + tablePrefix + "player_data SET"
+                        + " total_coins_earned_cents = COALESCE(total_coins_earned, 0) * 100,"
+                        + " total_coins_spent_cents = COALESCE(total_coins_spent, 0) * 100";
+                int rows;
+                try (PreparedStatement stmt = conn.prepareStatement(backfill)) {
+                    rows = stmt.executeUpdate();
+                }
+
+                // 4) 写 done 标记并提交 —— 三条语句同一事务，要么全有要么全无。
+                String markDone = "UPDATE " + tablePrefix + "prefix_meta SET v = '"
+                        + COIN_CENTS_MIGRATION_DONE + "', updated_at = "
+                        + System.currentTimeMillis() + " WHERE k = ?";
+                try (PreparedStatement stmt = conn.prepareStatement(markDone)) {
+                    stmt.setString(1, COIN_CENTS_MIGRATION_KEY);
+                    stmt.executeUpdate();
+                }
+                conn.commit();
+                plugin.getLogger().info("Coin ledger migrated to cents for " + rows
+                        + " players (" + COIN_CENTS_MIGRATION_KEY + " = done). "
+                        + "Legacy yuan columns are now frozen; do NOT delete the "
+                        + tablePrefix + "prefix_meta marker row.");
+            } catch (SQLException e) {
+                try {
+                    conn.rollback();
+                } catch (SQLException rollbackEx) {
+                    e.addSuppressed(rollbackEx);
+                }
+                plugin.getLogger().log(Level.SEVERE,
+                        "Coin cents migration FAILED and was rolled back. The plugin will not"
+                                + " start: yuan values must not be reinterpreted as cents"
+                                + " (250.00 coins would display as 2.50). Fix the database"
+                                + " (disk/lock/permission) and restart — the migration will"
+                                + " retry on next startup.", e);
+                throw e;
+            } finally {
+                try {
+                    conn.setAutoCommit(true);
+                } catch (SQLException e) {
+                    plugin.getLogger().log(Level.WARNING,
+                            "Failed to restore auto-commit after coin cents migration", e);
+                }
+            }
+        }
+    }
+
+    /**
+     * D6 修复的收尾：把升级库上<b>还建在冻结元列</b> {@code total_coins_earned} 上的
+     * {@code idx_player_data_coins} 删掉，让 {@link #createIndexIfMissing} 的既有注册
+     * 在 cents 列上重建。
+     *
+     * <h2>为什么必须显式删旧建新</h2>
+     * <p>{@code idx_player_data_coins} 自 1.0.7-r3 就存在且指向元列。本次改造只改了
+     * {@code createIndexIfMissing} 的注册目标（SQLite 分支是 {@code CREATE INDEX IF NOT
+     * EXISTS}、MySQL 分支按<b>索引名</b>查 {@code information_schema} 判重）——
+     * 升级库上同名索引已存在，两个分支都会按名字命中而跳过，cents 列的索引
+     * <b>永远建不出来</b>。后果：{@code getTopCoins} 的
+     * {@code ORDER BY total_coins_earned_cents} 退化成全表扫描 + 排序（10 万行实测
+     * 约 315ms，正是该索引当初要消灭的缺陷；榜单缓存每 5 分钟一次），同时死掉的
+     * 元列索引继续产生写放大。测试夹具的 legacy 库早于该索引存在，行为测试测不出
+     * 这个缺口，只有真实升级路径踩中 —— 故这里按索引<b>内容</b>（排序列）判断，
+     * 而不是按名字。
+     *
+     * <h2>时序与幂等</h2>
+     * <ul>
+     *   <li>必须排在 {@link #ensureCoinCentsMigration} <b>之后</b>：迁移没完成（fail-closed
+     *       抛出）时根本走不到这里，不会在「元值尚未换算」的库上删索引；</li>
+     *   <li>DDL 不进迁移事务：MySQL 的 DDL 隐式提交，混进事务会破坏「标记 + 回填
+     *       要么全有要么全无」的原子性；SQLite 虽支持事务内 DDL，这里统一放在迁移
+     *       提交之后，两方言行为一致；</li>
+     *   <li>幂等：索引已指向 cents 列（全新库、或上一次启动已重建）→ 检测为否，
+     *       一次读写都不做；重建交给紧随其后每次启动都会跑的
+     *       {@code createIndexIfMissing("idx_player_data_coins", "player_data(total_coins_earned_cents)")}；</li>
+     *   <li>失败语义与 {@link #createIndexIfMissing} 同口径：索引是性能优化不是正确性，
+     *       删/建失败只记 fine，绝不阻断启动。</li>
+     * </ul>
+     */
+    private void rebuildPlayerCoinsIndexIfStale() {
+        String fullIndex = tablePrefix + "idx_player_data_coins";
+        String fullTable = tablePrefix + "player_data";
+        synchronized (connectionLock) {
+            try {
+                boolean stale;
+                if (isSQLite()) {
+                    // sqlite_master.sql 是建索引时的原文（CREATE INDEX <name> ON <table>(<cols>)）。
+                    // 元列 total_coins_earned 是 cents 列 total_coins_earned_cents 的前缀，
+                    // 必须先排除后者再判前者，否则永假。
+                    String sql = null;
+                    try (PreparedStatement stmt = getConnection().prepareStatement(
+                            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?")) {
+                        stmt.setString(1, fullIndex);
+                        try (ResultSet rs = stmt.executeQuery()) {
+                            sql = rs.next() ? rs.getString(1) : null;
+                        }
+                    }
+                    stale = sql != null && sql.contains("total_coins_earned")
+                            && !sql.contains("total_coins_earned_cents");
+                } else {
+                    // MySQL：information_schema.statistics 每个索引列一行；该索引设计上单列，
+                    // 任一行的 COLUMN_NAME 是元列（且没有 cents 列的行）即 stale。
+                    boolean hasYuanCol = false;
+                    boolean hasCentsCol = false;
+                    try (PreparedStatement stmt = getConnection().prepareStatement(
+                            "SELECT COLUMN_NAME FROM information_schema.statistics "
+                                    + "WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?")) {
+                        stmt.setString(1, fullTable);
+                        stmt.setString(2, fullIndex);
+                        try (ResultSet rs = stmt.executeQuery()) {
+                            while (rs.next()) {
+                                String col = rs.getString(1);
+                                if ("total_coins_earned".equals(col)) {
+                                    hasYuanCol = true;
+                                } else if ("total_coins_earned_cents".equals(col)) {
+                                    hasCentsCol = true;
+                                }
+                            }
+                        }
+                    }
+                    stale = hasYuanCol && !hasCentsCol;
+                }
+                if (!stale) {
+                    return;
+                }
+                // 删旧：SQLite 不带 ON table；MySQL 的 DROP INDEX ... ON table 两方言各自合法。
+                try (PreparedStatement stmt = getConnection().prepareStatement(isSQLite()
+                        ? "DROP INDEX " + fullIndex
+                        : "DROP INDEX " + fullIndex + " ON " + fullTable)) {
+                    stmt.executeUpdate();
+                }
+                plugin.getLogger().info("Rebuilding " + fullIndex + " on total_coins_earned_cents:"
+                        + " the existing index still pointed at the frozen yuan column"
+                        + " (pre-D6 upgrade) and getTopCoins would full-scan without this.");
+                // 立即重建（同一启动周期内生效）：createIndexIfMissing 在本方法之前已经跑过
+                // 一次（当时旧索引还在、被按名跳过），不能等下一次启动。这里刻意不走
+                // createIndexIfMissing——该方法的调用点被 IndexAndPragmaLintsTest 的 L1
+                // 钉为「idx_player_data_coins 恰好注册 1 次」，第二处调用会让 lint 红。
+                // 旧索引刚被删掉，直接建即可；两台服并发启动时第二个 CREATE 撞「已存在」
+                // 由下方 catch 按索引非致命口径吞掉（与 createIndexIfMissing 同语义）。
+                try (PreparedStatement stmt = getConnection().prepareStatement(
+                        "CREATE INDEX " + (isSQLite() ? "IF NOT EXISTS " : "")
+                                + fullIndex + " ON " + fullTable + "(total_coins_earned_cents)")) {
+                    stmt.executeUpdate();
+                }
+            } catch (SQLException e) {
+                plugin.getLogger().fine("Coin leaderboard index rebuild skipped: " + e.getMessage());
+            }
+        }
     }
 
     /**
@@ -1853,15 +2116,21 @@ public class DatabaseManager {
     //  Leaderboard queries
     // ============================================================
 
-    /** Get top players by lifetime coins earned. */
+    /**
+     * Get top players by lifetime coins earned.
+     *
+     * <p><b>单位：分</b>（D6 修复：1 元 = 100 分）—— {@link LeaderboardEntry#score}
+     * 携带的是 {@code total_coins_earned_cents} 列原值；渲染层用
+     * {@code CoinsFormat.displayCents} 换元显示。
+     */
     public List<LeaderboardEntry> getTopCoins(int limit) {
         List<LeaderboardEntry> entries = new ArrayList<>();
         // R-05：隐身者（player_profiles.show_in_square = 0）不上榜；
         // 无档案行视为默认可见。SELECT…JOIN…WHERE 口径 SQLite/MySQL 通用，无需 isSQLite 分支。
-        String sql = "SELECT d.uuid, d.player_name, d.total_coins_earned FROM " + tablePrefix
+        String sql = "SELECT d.uuid, d.player_name, d.total_coins_earned_cents FROM " + tablePrefix
                 + "player_data d LEFT JOIN " + tablePrefix + "player_profiles p ON p.uuid = d.uuid"
                 + " WHERE COALESCE(p.show_in_square, 1) <> 0"
-                + " ORDER BY d.total_coins_earned DESC LIMIT ?";
+                + " ORDER BY d.total_coins_earned_cents DESC LIMIT ?";
         synchronized (connectionLock) {
             try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
                 stmt.setInt(1, limit);
@@ -1873,7 +2142,7 @@ public class DatabaseManager {
                         if (name == null || name.isEmpty()) {
                             name = uuid.toString();
                         }
-                        entries.add(new LeaderboardEntry(uuid, name, rs.getLong("total_coins_earned"),
+                        entries.add(new LeaderboardEntry(uuid, name, rs.getLong("total_coins_earned_cents"),
                                 0, 0, 0, rank++));
                     }
                 }
@@ -2678,7 +2947,7 @@ public class DatabaseManager {
      *
      * <p>形状照 {@link Last7DaysStatsRead}（聚合投影 + 布尔状态位挂外层）；
      * 失败态载荷照 {@link CheckInLoad}（{@code null}，不是占位的 {@code (0, 0)}）。
-     * 命名照 {@link CoinsEarnedRead} / {@link StatsCountRead}（{@code get*WithStatus}
+     * 命名照 {@link CoinsCentsRead} / {@link StatsCountRead}（{@code get*WithStatus}
      * 配 {@code *Read}）。
      *
      * <p><b>为什么载荷是 null 而不是 (0,0)</b>：{@code (0,0)} 与「确实一场没赢过」
@@ -3230,7 +3499,7 @@ public class DatabaseManager {
 
     /**
      * 面板聚合读（{@code COUNT}/{@code SUM} 那一档）的<b>三态</b>结果 ——
-     * 照 {@link CoinsEarnedRead} / {@link OnboardingLoad} 范式。
+     * 照 {@link CoinsCentsRead} / {@link OnboardingLoad} 范式。
      *
      * <h2>为什么这几个聚合读必须三态</h2>
      * {@code /api/stats} 的六个聚合值由 {@code StatisticsHttpServer} 的
@@ -3245,7 +3514,7 @@ public class DatabaseManager {
      * 所以失败必须能被缓存识别 —— 识别之后缓存走「保留旧值 + 不推进时间戳」那条既有契约
      * （见 {@code TtlSnapshotCache} 契约 5），而不是发布一个假 0。
      *
-     * <p><b>为什么是 boolean 而不是 enum</b>：与 {@link CoinsEarnedRead} 不同，这里没有
+     * <p><b>为什么是 boolean 而不是 enum</b>：与 {@link CoinsCentsRead} 不同，这里没有
      * 「无行 ≡ 0」这一档需要区分 —— 聚合查询恒返回一行，{@code 0} 就是真值。
      * 唯一需要区分的是「读到了」与「读失败」。
      *
@@ -3378,16 +3647,19 @@ public class DatabaseManager {
     /**
      * Sum lifetime coins earned from all players.
      *
-     * <p>保留原签名与原语义（读失败仍返回 {@code 0L}），委托给三态版
-     * {@link #getTotalCoinsEarnedWithStatus()}。
+     * <p><b>单位：分</b>（D6 修复：1 元 = 100 分）。读的是
+     * {@code total_coins_earned_cents} 列；需要元口径的调用方自行 {@code /100}。
+     *
+     * <p>保留原语义（读失败仍返回 {@code 0L}），委托给三态版
+     * {@link #getTotalCoinsEarnedCentsWithStatus()}。
      */
-    public long getTotalCoinsEarned() {
-        return getTotalCoinsEarnedWithStatus().value();
+    public long getTotalCoinsEarnedCents() {
+        return getTotalCoinsEarnedCentsWithStatus().value();
     }
 
-    /** {@link #getTotalCoinsEarned()} 的三态版（失败 → {@link StatsCountRead#FAILED}）。 */
-    public StatsCountRead getTotalCoinsEarnedWithStatus() {
-        String sql = "SELECT COALESCE(SUM(total_coins_earned), 0) FROM " + tablePrefix + "player_data";
+    /** {@link #getTotalCoinsEarnedCents()} 的三态版（失败 → {@link StatsCountRead#FAILED}）。 */
+    public StatsCountRead getTotalCoinsEarnedCentsWithStatus() {
+        String sql = "SELECT COALESCE(SUM(total_coins_earned_cents), 0) FROM " + tablePrefix + "player_data";
         synchronized (connectionLock) {
             Connection conn = getConnection();
             try (PreparedStatement stmt = conn.prepareStatement(sql);
@@ -3408,21 +3680,24 @@ public class DatabaseManager {
     /**
      * Sum coin spending recorded by this plugin.
      *
-     * <p>保留原签名与原语义（读失败仍返回 {@code 0L}），委托给三态版
-     * {@link #getTotalCoinsSpentWithStatus()}。
+     * <p><b>单位：分</b>（D6 修复：1 元 = 100 分）。读的是
+     * {@code total_coins_spent_cents} 列。
+     *
+     * <p>保留原语义（读失败仍返回 {@code 0L}），委托给三态版
+     * {@link #getTotalCoinsSpentCentsWithStatus()}。
      *
      * <p><b>为什么本方法也要三态</b>：它不在缺陷单列出的 5 个方法里，但
      * {@code computeStatsSnapshot()} 是<b>同一批</b>聚合读的一部分 —— 只要它还折成 0，
      * 「全 0 假快照」就仍然能被构造出来（{@code totalCoinsSpent} 单格是假的），
      * 只是少了 1/6 的假象。快照的失败判定必须覆盖快照里的<b>每一个</b>字段。
      */
-    public long getTotalCoinsSpent() {
-        return getTotalCoinsSpentWithStatus().value();
+    public long getTotalCoinsSpentCents() {
+        return getTotalCoinsSpentCentsWithStatus().value();
     }
 
-    /** {@link #getTotalCoinsSpent()} 的三态版（失败 → {@link StatsCountRead#FAILED}）。 */
-    public StatsCountRead getTotalCoinsSpentWithStatus() {
-        String sql = "SELECT COALESCE(SUM(total_coins_spent), 0) FROM " + tablePrefix + "player_data";
+    /** {@link #getTotalCoinsSpentCents()} 的三态版（失败 → {@link StatsCountRead#FAILED}）。 */
+    public StatsCountRead getTotalCoinsSpentCentsWithStatus() {
+        String sql = "SELECT COALESCE(SUM(total_coins_spent_cents), 0) FROM " + tablePrefix + "player_data";
         synchronized (connectionLock) {
             try (PreparedStatement stmt = getConnection().prepareStatement(sql);
                  ResultSet rs = stmt.executeQuery()) {
@@ -3436,28 +3711,52 @@ public class DatabaseManager {
         }
     }
 
-    public boolean recordCoinsEarned(UUID playerId, double amount) {
-        return adjustCoins(playerId, "total_coins_earned", amount);
-    }
-
-    public boolean recordCoinsSpent(UUID playerId, double amount) {
-        return adjustCoins(playerId, "total_coins_spent", amount);
+    /**
+     * 金币流水写入（earned 方向）。<b>单位：分</b>（1 元 = 100 分），换算在调用方完成 ——
+     * 发币点把 Vault 实付的同一分值同时交给 Vault 与本方法（实发 == 流水）。
+     *
+     * <p><b>为什么不保留旧的 double 元签名</b>：double→long 换参数类型会让旧调用点的
+     * 整数字面量静默拓宽成「错误单位的分」，编译器抓不到；改成方法名后所有旧调用点
+     * 直接编译失败，由编译器枚举收口（简报 forbidden 第 2 条，禁止留垫片）。
+     *
+     * @param cents 本次记入的金额（分，必须为正；非正走「无需写入」早退）
+     * @return {@code true} = 已写入（或参数无需写入）；{@code false} = 写库失败
+     */
+    public boolean recordCoinsEarnedCents(UUID playerId, long cents) {
+        return adjustCoins(playerId, "total_coins_earned_cents", cents);
     }
 
     /**
-     * {@code total_coins_earned} / {@code total_coins_spent} 的写穿真源（统计与成就用）。
+     * 金币流水写入（spent 方向）。<b>单位：分</b>，语义同 {@link #recordCoinsEarnedCents}。
+     *
+     * @param cents 本次记入的金额（分，必须为正；非正走「无需写入」早退）
+     * @return {@code true} = 已写入（或参数无需写入）；{@code false} = 写库失败
+     */
+    public boolean recordCoinsSpentCents(UUID playerId, long cents) {
+        return adjustCoins(playerId, "total_coins_spent_cents", cents);
+    }
+
+    /**
+     * {@code total_coins_earned_cents} / {@code total_coins_spent_cents} 的写穿真源
+     * （统计与成就用）。<b>单位：分</b>（1 元 = 100 分）—— {@code BIGINT} 列存分值，
+     * 不再在绑定参数处做任何四舍五入（那是 D6 偏差的根源），换算上移到调用方。
      *
      * <p><b>R11：返回 {@code boolean}（原为 {@code void}）。</b>原实现吞掉 {@code SQLException}
      * 只记 WARNING —— 写失败 = 玩家的金币流水漏记，统计偏少且无任何可察觉信号。
      *
-     * <p><b>参数被拒时返回 {@code true} 而不是 {@code false}</b>：{@code amount <= 0} 或列名
+     * <p><b>参数被拒时返回 {@code true} 而不是 {@code false}</b>：{@code cents <= 0} 或列名
      * 不在白名单里属于「调用方给了一个不需要写的东西」，不是「写库失败」。把它报成
      * {@code false} 会让调用方去重试一个永远不会成功、也不该成功的操作。
      *
+     * <p><b>白名单只认两个 cents 列</b>：旧元列（{@code total_coins_earned} /
+     * {@code total_coins_spent}）自迁移完成起冻结（见 {@link #ensureCoinCentsMigration}），
+     * 全仓无写入者 —— 把旧列名加回白名单会把冻结列复活，测试
+     * {@code CoinLedgerRoundingTest} 的结构 lint 会红。
+     *
      * @return {@code true} = 已写入（或参数无需写入）；{@code false} = 写库失败
      */
-    private boolean adjustCoins(UUID playerId, String column, double amount) {
-        if (amount <= 0 || !(column.equals("total_coins_earned") || column.equals("total_coins_spent"))) {
+    private boolean adjustCoins(UUID playerId, String column, long cents) {
+        if (cents <= 0 || !(column.equals("total_coins_earned_cents") || column.equals("total_coins_spent_cents"))) {
             return true;
         }
         String sql = "INSERT INTO " + tablePrefix + "player_data (uuid, " + column + ", updated_at) VALUES (?, ?, ?) "
@@ -3467,7 +3766,7 @@ public class DatabaseManager {
         synchronized (connectionLock) {
             try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
                 stmt.setString(1, playerId.toString());
-                stmt.setLong(2, Math.round(amount));
+                stmt.setLong(2, cents);
                 stmt.setLong(3, System.currentTimeMillis());
                 stmt.executeUpdate();
                 return true;
@@ -3479,8 +3778,8 @@ public class DatabaseManager {
     }
 
     /**
-     * {@code total_coins_earned} 的<b>两态退化视图</b>（
-     * {@link #getCoinsEarnedWithStatus} 的折叠版）。
+     * {@code total_coins_earned_cents} 的<b>两态退化视图</b>（
+     * {@link #getCoinsEarnedCentsWithStatus} 的折叠版）。<b>单位：分</b>（1 元 = 100 分）。
      *
      * <p><b>语义</b>：与改造前逐字节一致 —— {@code READ_FAILED} 与「无行」都折成 {@code 0}。
      * 保留它<b>不是</b>因为它是个好接口，而是因为三个调用方（
@@ -3492,24 +3791,24 @@ public class DatabaseManager {
      * 继续用本方法就会把「不知道」固化成「确认的 0」。
      *
      * @param playerId the player
-     * @return 库内累计金币；无行或读失败均为 {@code 0}
+     * @return 库内累计金币（<b>分</b>）；无行或读失败均为 {@code 0}
      */
-    public long getCoinsEarned(UUID playerId) {
-        return getCoinsEarnedWithStatus(playerId).value();
+    public long getCoinsEarnedCents(UUID playerId) {
+        return getCoinsEarnedCentsWithStatus(playerId).value();
     }
 
     /**
-     * R22-D2：{@code total_coins_earned} 读取结果的<b>可分辨</b>状态。
+     * R22-D2：{@code total_coins_earned}（现为 cents 列）读取结果的<b>可分辨</b>状态。
      *
-     * <p><b>为什么需要它</b>：{@link #getCoinsEarned} 在 {@code SQLException} 时
+     * <p><b>为什么需要它</b>：{@link #getCoinsEarnedCents} 在 {@code SQLException} 时
      * {@code return 0L}，与「这个玩家确实赚了 0 枚」逐字节同形。对展示型调用方无害，
      * 但 {@code LLEPapiExpansion.scheduleCoinsLoad} 的 javadoc 逐字承诺
      * 「<b>绝不</b>把失败折成 0 写进缓存 —— 那会把「不知道」固化成「确实是 0」」，
      * 而它的 {@code catch (RuntimeException)} 根本收不到 SQL 失败（异常在
-     * {@code getCoinsEarned} 内部就被吃掉了）—— 那段承诺是死代码，
+     * {@code getCoinsEarnedCents} 内部就被吃掉了）—— 那段承诺是死代码，
      * 且失败值会走 60s「确认值」TTL 而不是 15s 退避，记分板对本人显示可信的假 0。
      *
-     * <p><b>为什么只有两态</b>：{@code player_data} 无行 ≡ 0 枚（此人确实没赚过），
+     * <p><b>为什么只有两态</b>：{@code player_data} 无行 ≡ 0 分（此人确实没赚过），
      * 两者语义相同，不像 {@code MinSeasonIdResult} 那样有「表空 vs 有值」的业务分支。
      * 真正需要区分的只有「读到了」与「读失败」。
      */
@@ -3524,16 +3823,16 @@ public class DatabaseManager {
      * {@link CoinsReadResult} 的带值版本（{@code PRESENT} 时携带库内值）。
      *
      * @param result 状态
-     * @param value  已确认的库内值；{@code READ_FAILED} 时无意义（恒 0）
+     * @param value  已确认的库内值（<b>分</b>）；{@code READ_FAILED} 时无意义（恒 0）
      */
-    public record CoinsEarnedRead(CoinsReadResult result, long value) {
+    public record CoinsCentsRead(CoinsReadResult result, long value) {
 
         /** 读失败的共享实例（避免每次失败都新建对象 —— PAPI 每秒可能读多次）。 */
-        public static final CoinsEarnedRead FAILED = new CoinsEarnedRead(CoinsReadResult.READ_FAILED, 0L);
+        public static final CoinsCentsRead FAILED = new CoinsCentsRead(CoinsReadResult.READ_FAILED, 0L);
 
-        /** 已确认值的工厂方法。 */
-        public static CoinsEarnedRead present(long value) {
-            return new CoinsEarnedRead(CoinsReadResult.PRESENT, value);
+        /** 已确认值的工厂方法（入参为<b>分</b>）。 */
+        public static CoinsCentsRead presentCents(long value) {
+            return new CoinsCentsRead(CoinsReadResult.PRESENT, value);
         }
 
         /** @return {@code true} = 本次读取失败，{@code value} 不可信 */
@@ -3543,26 +3842,27 @@ public class DatabaseManager {
     }
 
     /**
-     * 三态版 {@code total_coins_earned} 读取（见 {@link CoinsEarnedRead}）。
+     * 三态版 {@code total_coins_earned_cents} 读取（见 {@link CoinsCentsRead}）。
+     * <b>单位：分</b>（1 元 = 100 分）。
      *
-     * <p>SQL 与异常处理与 {@link #getCoinsEarned} 完全一致（失败仍落
+     * <p>SQL 与异常处理与 {@link #getCoinsEarnedCents} 完全一致（失败仍落
      * {@code Level.WARNING} "Failed to query coins for ..." —— 服主需要这条一手信号），
-     * 唯一差别是失败时返回 {@link CoinsEarnedRead#FAILED} 而不是一个看起来可信的 0。
+     * 唯一差别是失败时返回 {@link CoinsCentsRead#FAILED} 而不是一个看起来可信的 0。
      *
      * @param playerId the player
      * @return {@code PRESENT}（含无行的 0）或 {@code READ_FAILED}
      */
-    public CoinsEarnedRead getCoinsEarnedWithStatus(UUID playerId) {
-        String sql = "SELECT total_coins_earned FROM " + tablePrefix + "player_data WHERE uuid = ?";
+    public CoinsCentsRead getCoinsEarnedCentsWithStatus(UUID playerId) {
+        String sql = "SELECT total_coins_earned_cents FROM " + tablePrefix + "player_data WHERE uuid = ?";
         synchronized (connectionLock) {
             try (PreparedStatement stmt = getConnection().prepareStatement(sql)) {
                 stmt.setString(1, playerId.toString());
                 try (ResultSet rs = stmt.executeQuery()) {
-                    return CoinsEarnedRead.present(rs.next() ? rs.getLong(1) : 0L);
+                    return CoinsCentsRead.presentCents(rs.next() ? rs.getLong(1) : 0L);
                 }
             } catch (SQLException e) {
                 plugin.getLogger().log(Level.WARNING, "Failed to query coins for " + playerId, e);
-                return CoinsEarnedRead.FAILED;
+                return CoinsCentsRead.FAILED;
             }
         }
     }
@@ -3708,7 +4008,7 @@ public class DatabaseManager {
     }
 
     /**
-     * 7 天曲线的<b>三态</b>结果（照 {@link CoinsEarnedRead} 范式）。
+     * 7 天曲线的<b>三态</b>结果（照 {@link CoinsCentsRead} 范式）。
      *
      * @param days       7 个元素，含今天，缺数据的日子补 0；
      *                   {@code readFailed=true} 时它是<b>补零的假曲线</b>，仅供展示兜底，
@@ -6668,7 +6968,7 @@ public class DatabaseManager {
     /**
      * R6-D：诊断用行数统计。
      *
-     * <p>表名<b>只接受白名单内的 23 张逻辑表名</b>（不含 table-prefix，如
+     * <p>表名<b>只接受白名单内的 24 张逻辑表名</b>（不含 table-prefix，如
      * {@code player_data}；若传入已带前缀的完整名也会被识别并剥掉前缀），
      * 其余一律拒绝并返回 -1——杜绝把外部输入拼进 SQL 造成注入/误查。
      * 前缀取自配置 {@code database.mysql.table-prefix}（SQLite 同样生效）。
@@ -6711,7 +7011,7 @@ public class DatabaseManager {
     }
 
     /**
-     * R6-D：允许 {@link #countRows(String)} 统计的逻辑表名白名单（23 张，与
+     * R6-D：允许 {@link #countRows(String)} 统计的逻辑表名白名单（24 张，与
      * {@code createTables()} 的建表清单一一对应）。
      *
      * <p>新增表时必须同步补进本集合，否则诊断统计会安全地拒绝该表名。
@@ -6739,7 +7039,9 @@ public class DatabaseManager {
             "seasons",
             "season_rewards",
             "classes",
-            "class_members"
+            "class_members",
+            // 金币分迁移的元数据表（D6 修复）：不进白名单则诊断统计会拒绝该表名。
+            "prefix_meta"
     );
 
     /**

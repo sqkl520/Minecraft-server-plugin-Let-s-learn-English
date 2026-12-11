@@ -471,7 +471,7 @@ class GuiOpenIdentityTest {
             when(configManager.isLeaderboardEnabled()).thenReturn(true);
             // open() 读 progress-system.leaderboard.display-count 与 english-square.default-mode。
             when(configManager.getMainConfig()).thenReturn(mainConfig);
-            // 头像区（第 2 页只渲染 2 行）按 targetId 取名；自己头像槽读 getCoinsEarned。
+            // 头像区（第 2 页只渲染 2 行）按 targetId 取名；自己头像槽读 getCoinsEarnedCents。
             when(viewer.getUniqueId()).thenReturn(VIEWER_ID);
             when(plugin.getPlayerDataStore()).thenReturn(dataStore);
             when(dataStore.getPlayerName(any())).thenReturn("SomePlayer");
@@ -482,7 +482,7 @@ class GuiOpenIdentityTest {
             when(plugin.getProgressManager()).thenReturn(progressManager);
             when(progressManager.getLeaderboard()).thenReturn(leaderboard);
             when(leaderboard.getTopPlayers(any(), anyInt())).thenReturn(entries);
-            // 非 ALL_PLAYERS 模式下自己头像槽读 getCoinsEarned（leaderboard.rank-entry）。
+            // 非 ALL_PLAYERS 模式下自己头像槽读 getCoinsEarnedCents（leaderboard.rank-entry）。
             when(plugin.getDatabaseManager()).thenReturn(mock(DatabaseManager.class));
 
             GuiCapture capture = captureGui(() -> new EnglishSquareGUI(plugin)

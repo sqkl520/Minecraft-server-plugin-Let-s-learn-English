@@ -30,6 +30,7 @@ import com.letslearnenglish.minecraftplugin.core.social.SocialManager;
 import com.letslearnenglish.minecraftplugin.data.PlayerDataStore;
 import com.letslearnenglish.minecraftplugin.gui.identity.GuiViewKey;
 import com.letslearnenglish.minecraftplugin.gui.identity.PluginGuiHolder;
+import com.letslearnenglish.minecraftplugin.util.CoinsFormat;
 import com.letslearnenglish.minecraftplugin.util.MessageUtil;
 
 /**
@@ -500,7 +501,7 @@ public class EnglishSquareGUI {
      *   <li>ALL_PLAYERS：{@code countActiveSquareEntries}（算页数）→ clamp 页码 →
      *       {@code getActiveSquareEntries(PLAYERS_PER_PAGE, (page-1)*28)}（本页切片）→
      *       自己那一行的统计（本页命中则零额外查库，未命中才回落 {@code getPlayerStats}）；</li>
-     *   <li>排名模式：{@code getTopPlayers} + 自己头像的 {@code getCoinsEarned}。</li>
+     *   <li>排名模式：{@code getTopPlayers} + 自己头像的 {@code getCoinsEarnedCents}。</li>
      * </ul>
      *
      * @param viewerId    打开者 UUID（只用于「自己头像」统计与日志）
@@ -559,7 +560,8 @@ public class EnglishSquareGUI {
             int safePage = clampPage(page, totalPages);
             Long coins = null;
             try {
-                coins = plugin.getDatabaseManager().getCoinsEarned(viewerId);
+                // D6 修复：读侧改分（1 元 = 100 分），渲染层 CoinsFormat.displayCents 换元显示。
+                coins = plugin.getDatabaseManager().getCoinsEarnedCents(viewerId);
             } catch (Exception e) {
                 logWarning("Failed to preload English-square coins for " + viewerId, e);
             }
@@ -761,11 +763,13 @@ public class EnglishSquareGUI {
                     MessageUtil.getGuiMsg(messages, "square.click-hint"));
         } else {
             // 排名模式：金币由异步段取（null = 没取到，按旧实现最坏值 0）。
+            // D6 修复：缓存值是分，渲染层 CoinsFormat.displayCents 换元显示
+            //（整元输出与旧版逐字节一致，亚元定宽两位小数）。
             long ownCoins = data.ownCoins() != null ? data.ownCoins() : 0L;
             ownInfo = ChatColor.translateAlternateColorCodes('&',
                     MessageUtil.getGuiMsg(messages, "leaderboard.rank-entry")
                             .replace("{rank}", "-")
-                            .replace("{score}", String.valueOf(ownCoins)));
+                            .replace("{score}", CoinsFormat.displayCents(ownCoins)));
         }
         String ownClickHint = ChatColor.translateAlternateColorCodes('&',
                 MessageUtil.getGuiMsg(messages, "square.click-hint"));

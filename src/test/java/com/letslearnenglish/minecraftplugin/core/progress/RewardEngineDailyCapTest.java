@@ -298,7 +298,7 @@ class RewardEngineDailyCapTest {
         assertEquals(0, depositCalls.get(), "非法金额不得产生任何 Vault 调用");
         assertEquals(0L, vaultBalanceCents.get());
         assertEquals(0L, dbCoinsEarned(PLAYER_ID),
-                "非法金额不得写 total_coins_earned（流水与钱必须一致）");
+                "非法金额不得写 total_coins_earned_cents（流水与钱必须一致）");
         assertEquals(0L, dbDailyCents(PLAYER_ID),
                 "非法金额不得占用今日额度");
     }
@@ -461,7 +461,7 @@ class RewardEngineDailyCapTest {
                 "额度用满后复习答错仍必须扣钱（日限只拦发币，不拦扣钱）喵");
         assertEquals(49500L, vaultBalanceCents.get(),
                 "余额应扣到 495.00，实际：" + vaultBalanceCents.get());
-        assertEquals(5L, dbCoinsSpent(PLAYER_ID), "SPENT 方向流水应记 5");
+        assertEquals(5L * 100, dbCoinsSpent(PLAYER_ID), "SPENT 方向流水应记 500 分（5.00 元）");
     }
 
     // ==================================================================
@@ -517,6 +517,91 @@ class RewardEngineDailyCapTest {
         assertEquals(100.0, second, 1e-9,
                 "流水失败后今日额度仍应记为已用 400，第二笔只能拿 100喵");
         assertEquals(50000L, vaultBalanceCents.get());
+    }
+
+    // ==================================================================
+    // 3b. 实发 == 流水（D6 嫁接 A：补偿 DB 层测试往返自证性的交叉断言）
+    // ==================================================================
+
+    /**
+     * <b>D6 嫁接 A 的变异探测面</b>：把「Vault 桩累计的分」与「流水列直读的分」
+     * 交叉比对 —— 两条路径共享<b>同一个</b>分值（payCappedReward 把判据放行的
+     * {@code hold.grantedCents()} 同时交给 Vault 与 recordCoinLedger）。
+     *
+     * <p>为什么需要这条：只看流水列（写 → 读同一列）是<b>往返自证</b>——把
+     * adjustCoins 的绑定改成别的值、把换算上移/下移半步，都可能有「写读一致但
+     * 与实发无关」的假绿。Vault 桩独立记账，把绑定改回 {@code Math.round(cents)}
+     * 的旧取整或丢掉 ×100 都会在这里被当场抓到。
+     */
+    @Test
+    @DisplayName("D6 嫁接 A：Vault 分桩累计 == 流水列直读（实发 == 流水的变异探测器）")
+    void vaultStubTotalEqualsLifetimeLedgerColumn() {
+        // 一批含亚币的发放：0.20 / 14.28 / 100 —— 既有整币也有亚币。
+        double paid1 = engine.depositCappedReward(player, 0.20);
+        assertEquals(0.20, paid1, 1e-9, "亚币单笔应原样放行（cap 500 远未触顶）");
+        double paid2 = engine.depositCappedReward(player, 14.28);
+        assertEquals(14.28, paid2, 1e-9, "按比例结算产物（14.28）应原样放行");
+        double paid3 = engine.depositCappedReward(player, 100.0);
+        assertEquals(100.0, paid3, 1e-9, "整币照常");
+
+        long vaultTotalCents = depositedCents.get();
+        assertEquals(20L + 1428L + 10000L, vaultTotalCents,
+                "Vault 桩累计必须是 0.20 + 14.28 + 100.00 = 114.48 元 = 11448 分");
+
+        assertEquals(vaultTotalCents, dbCoinsEarned(PLAYER_ID),
+                "lifetime 流水（分）必须与 Vault 实发合计（分）逐分相等 —— "
+                        + "D6 修复前这里差 14280 分（0.20 记 0、14.28 记 14 元）。"
+                        + "把写侧绑定改回元取整或丢掉 ×100 的变异体在本断言红。");
+
+        // 返回值合计与两条真源也必须同源（三向交叉）。
+        assertEquals(114.48, paid1 + paid2 + paid3, 1e-9);
+    }
+
+    /**
+     * unlimited 路径（{@code money.daily-cap <= 0}）的实发 == 流水：改前该路径
+     * 把配置原值（可能含亚分）直接交给 Vault，而流水按元取整 —— 亚分配置下
+     * 两条路径本来就不等。D6 后统一为 {@code grantedCents / 100.0}。
+     */
+    @Test
+    @DisplayName("D6：unlimited 路径实发 == grantedCents/100.0，流水与 Vault 同源")
+    void unlimitedPathPaysAndRecordsTheSameCents() {
+        config.set("money.daily-cap", 0);
+        double paid = engine.depositCappedReward(player, 14.28);
+
+        assertEquals(14.28, paid, 1e-9,
+                "unlimited 放行的实付必须等于 grantedCents/100.0（14.28 元 = 1428 分，无亚分漂移）");
+        assertEquals(1428L, depositedCents.get(),
+                "Vault 桩收到的必须是 1428 分（不是配置原值的亚分影子）");
+        assertEquals(1428L, dbCoinsEarned(PLAYER_ID),
+                "lifetime 流水（分）与 Vault 实发（分）在 unlimited 路径同样必须逐分相等");
+    }
+
+    /**
+     * 复习倍率族（AC6 的落点订正）：默认配置 base 10 × review-multiplier 1.2 ×
+     * 五档 combo（1.0/1.5/2.0/2.5/3.0）= 12/18/24/30/36 元，全部整币 ——
+     * lifetime 流水必须逐分等于 1200/1800/2400/3000/3600（合计 12000 分 = 120 元）。
+     * 倍率算术在改造中未动，此族原本没有流水断言；补上后「复习路径的发放总额
+     * 与 lifetime 流水逐分一致」有了自己的归宿。
+     */
+    @Test
+    @DisplayName("D6：复习倍率族 12/18/24/30/36 元 → lifetime 流水逐分 1200/1800/2400/3000/3600")
+    void reviewMultiplierFamilyRecordsExactCents() {
+        config.set("money.daily-cap", CAP); // 默认 500，五笔合计 120 元远未触顶
+        double[] combos = {1.0, 1.5, 2.0, 2.5, 3.0};
+        long[] expectedCentsEach = {1200L, 1800L, 2400L, 3000L, 3600L};
+        long runningVault = 0L;
+        for (int i = 0; i < combos.length; i++) {
+            engine.giveMoneyForReviewCorrect(player, combos[i], null);
+            runningVault += expectedCentsEach[i];
+            assertEquals(runningVault, dbCoinsEarned(PLAYER_ID),
+                    "复习路径（combo " + combos[i] + "）发完第 " + (i + 1) + " 笔后，lifetime 流水"
+                            + "必须与 Vault 实发累计逐分相等（本笔 " + expectedCentsEach[i]
+                            + " 分 = " + (expectedCentsEach[i] / 100.0) + " 元）");
+        }
+        assertEquals(12000L, dbCoinsEarned(PLAYER_ID),
+                "五档复习奖励合计 12+18+24+30+36 = 120 元 = 12000 分，逐分无舍入");
+        assertEquals(12000L, depositedCents.get(),
+                "Vault 桩累计与流水列同源（三向交叉的复习族版本）");
     }
 
     // ==================================================================
@@ -813,11 +898,11 @@ class RewardEngineDailyCapTest {
     }
 
     private long dbCoinsEarned(UUID playerId) {
-        return dbPlayerDataColumn(playerId, "total_coins_earned");
+        return dbPlayerDataColumn(playerId, "total_coins_earned_cents");
     }
 
     private long dbCoinsSpent(UUID playerId) {
-        return dbPlayerDataColumn(playerId, "total_coins_spent");
+        return dbPlayerDataColumn(playerId, "total_coins_spent_cents");
     }
 
     private long dbPlayerDataColumn(UUID playerId, String column) {

@@ -273,7 +273,7 @@ class SeasonClaimFailureAndPayoutRobustnessTest {
      * 反射调 private {@code payReward}：它是纯函数式判定，没有更外的可观察面。
      *
      * <p>传进来的 player 必须 stub 出 {@code getUniqueId()} —— 成功路径会调
-     * {@code recordCoinsEarned}，那里会 {@code playerId.toString()}，null 会 NPE。
+     * {@code recordCoinsEarnedCents}，那里会 {@code playerId.toString()}，null 会 NPE。
      * 这与被测逻辑无关，是测试夹具的责任。
      */
     private double invokePayReward(Player player, long cents) {

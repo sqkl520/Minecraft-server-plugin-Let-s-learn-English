@@ -375,6 +375,8 @@ database:
 > 因此**升级插件会就地改写现有库文件**。若你需要保留升级前的可比对快照，请停服后连
 > `-wal` / `-shm` 副文件一起复制，而不是只拷 `.db`（见 6.6 节）。
 
+> **金币分存储迁移（一次性，含升级/回滚约束）**：本版起金币流水在数据库里改存「分」（`total_coins_earned_cents` / `total_coins_spent_cents`），首次启动时由 `prefix_meta` 表的 `coin_ledger_cents_v1` 标记做一次性事务迁移（存量元值 ×100 换算，失败整体回滚且插件拒绝启动，修复后下次启动自动重试）。**约束**：① 停服换 JAR，不要热替换；② 多服共享同一 MySQL 时全部子服同批升级，禁止与旧 JAR 混跑（旧版写元列、新版写分列，互相看不见）；③ 禁止回滚旧 JAR——迁移后元列冻结，回滚会丢升级后的新账（确需回滚要手工 `UPDATE 元列 = cents列/100` 并自担风险）；④ 首启看日志：出现 `Coin ledger migrated to cents for N players` 的 INFO 即成功（N=0 也正常），`Coin cents migration FAILED and was rolled back` 的 SEVERE 属预期失败路径，按提示修库重启即可；⑤ `prefix_meta` 里的 `coin_ledger_cents_v1 = done` 行**不可手工删除**，删了下次启动会全表重放 ×100（数据灾难级）。
+
 #### 5.1.4 单词学习系统 (word-system)
 
 ```yaml
@@ -1493,7 +1495,7 @@ sqlite3 playerdata.db "PRAGMA freelist_count; PRAGMA page_count;"
 | `%lle_sessions%` | 累计学习会话数 |
 | `%lle_correct%` | 累计答对题数 |
 | `%lle_incorrect%` | 累计答错题数 |
-| `%lle_coins_earned%` | 累计获得金币（仅本人可见，他人视角显示隐私占位） |
+| `%lle_coins_earned%` | 累计获得金币（仅本人可见，他人视角显示隐私占位）；整元不带小数（`3200`），有亚元时定宽两位小数（`0.60`） |
 | `%lle_rank%` | 总榜名次（如 `#1`，未上榜显示"未上榜"/"Unranked"） |
 | `%lle_streak%` | 当前连续学习天数 |
 | `%lle_longest_streak%` | 历史最长连续学习天数 |

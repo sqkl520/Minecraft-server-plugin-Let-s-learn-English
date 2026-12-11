@@ -178,7 +178,8 @@ class WrongBookAndSquareAsyncTest {
          *       做一次 {@code SELECT ... FROM difficult_words}；</li>
          *   <li>{@code countActiveSquareEntries} → {@code SELECT COUNT(*)}；</li>
          *   <li>{@code getActiveSquareEntries} → {@code SELECT ... LIMIT ? OFFSET ?}；</li>
-         *   <li>{@code getCoinsEarned} → {@code SELECT total_coins_earned}。</li>
+         *   <li>{@code getCoinsEarnedCents} → {@code SELECT total_coins_earned_cents}
+         *       （D6 改名：金币读面全部换成 cents 版）。</li>
          * </ul>
          * 注意 {@code getPlayerName} <b>不在</b>名单内：它有 {@code isPrimaryThread()}
          * 守卫，非主线程直接回落 uuid，主线程名册查询是它既有的、刻意保留的行为。
@@ -187,7 +188,7 @@ class WrongBookAndSquareAsyncTest {
                 "getWrongBookEntries",
                 "countActiveSquareEntries",
                 "getActiveSquareEntries",
-                "getCoinsEarned",
+                "getCoinsEarnedCents",
         };
 
         /**
@@ -221,7 +222,7 @@ class WrongBookAndSquareAsyncTest {
         private static final String[] SQUARE_IO_ON_MAIN = {
                 "countActiveSquareEntries",
                 "getActiveSquareEntries",
-                "getCoinsEarned",
+                "getCoinsEarnedCents",
                 "loadSquareData",
         };
 
@@ -259,7 +260,7 @@ class WrongBookAndSquareAsyncTest {
         }
 
         @Test
-        @DisplayName("EnglishSquareGUI：open( 与 openHidden( 都不直接调两个广场查询 + getCoinsEarned")
+        @DisplayName("EnglishSquareGUI：open( 与 openHidden( 都不直接调两个广场查询 + getCoinsEarnedCents")
         void squareOpenDoesNotQueryOnMainThread() throws IOException {
             String src = stripComments(read(
                     "src/main/java/com/letslearnenglish/minecraftplugin/gui/EnglishSquareGUI.java"));
@@ -276,8 +277,8 @@ class WrongBookAndSquareAsyncTest {
             String loadBody = methodBody(src, "private SquareData loadSquareData(");
             assertTrue(loadBody.contains("countActiveSquareEntries"),
                     "取数方法里必须保留 COUNT 喵 —— 它是总页数的唯一来源，删掉会让广场永远只有 1 页");
-            assertTrue(loadBody.contains("getCoinsEarned"),
-                    "取数方法里必须保留 getCoinsEarned 喵 —— 榜单模式下自己头像的金币数值靠它");
+            assertTrue(loadBody.contains("getCoinsEarnedCents"),
+                    "取数方法里必须保留 getCoinsEarnedCents 喵 —— 榜单模式下自己头像的金币数值靠它");
 
             // R20-GUI2 假绿修复：scheduler==null 的同步兜底分支同样<b>不许</b>出现裸查询。
             // 实测把 `countActiveSquareEntries()` 直接内联到 open() 里（= 回到主线程查库），

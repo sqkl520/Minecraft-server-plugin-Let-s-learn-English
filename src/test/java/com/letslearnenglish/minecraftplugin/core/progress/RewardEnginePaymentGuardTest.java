@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyDouble;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -63,7 +64,7 @@ import com.letslearnenglish.minecraftplugin.util.MessageUtil;
  *   <li>null / 异常的桩是<b>真的</b>从 {@code Economy} mock 返回的，不是绕过被测代码的
  *       lambda —— 判据是「调用方不抛 + 钱没动 + 有 WARNING」，三者缺一即红；</li>
  *   <li>「钱没动」用 Vault 侧<b>记账桩</b>（{@code depositCalls} / {@code withdrawCalls}）+
- *       数据库真源（{@code total_coins_earned} / {@code daily_coin_counters}）双向核对，
+ *       数据库真源（{@code total_coins_earned_cents} / {@code daily_coin_counters}）双向核对，
  *       不是只看返回值；</li>
  *   <li>负数用例断言 {@code withdrawPlayer} <b>从未被调用</b>（{@code never()}），
  *       把「用 0 代替负数去调一次」这种半吊子修法也一并杀死。</li>
@@ -165,8 +166,8 @@ class RewardEnginePaymentGuardTest {
         // 内存替代：本类关心的不是落库，而是「钱没动时不该记流水」。
         // recordCoinsEarned/Spent 返回 true（成功），判据靠 verify(never()) 与调用记账。
         DatabaseManager databaseManager = mock(DatabaseManager.class);
-        when(databaseManager.recordCoinsEarned(any(UUID.class), anyDouble())).thenReturn(true);
-        when(databaseManager.recordCoinsSpent(any(UUID.class), anyDouble())).thenReturn(true);
+        when(databaseManager.recordCoinsEarnedCents(any(UUID.class), anyLong())).thenReturn(true);
+        when(databaseManager.recordCoinsSpentCents(any(UUID.class), anyLong())).thenReturn(true);
         when(databaseManager.isSQLite()).thenReturn(true);
         when(databaseManager.getTablePrefix()).thenReturn("lle_");
         // withConnection 的回调一律不执行：单参版返回 null（建表闸据此复位，等价于
@@ -209,7 +210,7 @@ class RewardEnginePaymentGuardTest {
         // （DB 在 setUp 里把 withConnection 打桩成"读失败"，真落库路径由
         //   RewardEngineDailyCapTest 用真 SQLite 覆盖；这里断言的是"根本没去写"。）
         verify(plugin.getDatabaseManager(), never())
-                .recordCoinsEarned(any(UUID.class), anyDouble());
+                .recordCoinsEarnedCents(any(UUID.class), anyLong());
         assertTrue(sentMessages.isEmpty(),
                 "失败时不得给玩家发「+N 金币」的假提示，实际：" + sentMessages);
     }
@@ -278,7 +279,7 @@ class RewardEnginePaymentGuardTest {
         assertTrue(log.contains("provider blew up"),
                 "WARNING 必须带上异常消息，实际：" + log);
         verify(plugin.getDatabaseManager(), never())
-                .recordCoinsEarned(any(UUID.class), anyDouble());
+                .recordCoinsEarnedCents(any(UUID.class), anyLong());
         assertTrue(sentMessages.isEmpty(), "失败时不得提示已发放，实际：" + sentMessages);
     }
 
@@ -333,7 +334,7 @@ class RewardEnginePaymentGuardTest {
                 "必须可见，实际：" + handler.describe());
         assertTrue(sentMessages.isEmpty(), "失败不得提示已扣款，实际：" + sentMessages);
         verify(plugin.getDatabaseManager(), never())
-                .recordCoinsSpent(any(UUID.class), anyDouble());
+                .recordCoinsSpentCents(any(UUID.class), anyLong());
     }
 
     // ==================================================================
@@ -393,7 +394,7 @@ class RewardEnginePaymentGuardTest {
         assertEquals(List.of(5.0), withdrawAmounts,
                 "合法配置必须照常扣 5.0喵 —— 只加防护不改既有行为");
         verify(plugin.getDatabaseManager(), times(1))
-                .recordCoinsSpent(PLAYER_ID, 5.0);
+                .recordCoinsSpentCents(PLAYER_ID, 500L);
         assertTrue(sentMessages.stream().anyMatch(m -> m.contains("money-review-penalty")),
                 "扣款成功应提示玩家，实际：" + sentMessages);
         assertFalse(handler.hasWarning(),
