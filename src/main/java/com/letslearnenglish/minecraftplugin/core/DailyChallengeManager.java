@@ -11,6 +11,8 @@ import com.letslearnenglish.minecraftplugin.data.repository.DailyChallengeReposi
 import com.letslearnenglish.minecraftplugin.util.MessageUtil;
 import org.bukkit.entity.Player;
 
+import java.io.File;
+import java.nio.file.Path;
 import java.time.LocalDate;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -326,7 +328,8 @@ public class DailyChallengeManager {
         // N9：欠账墓碑的跨重启载体（见字段 javadoc）。dataFolder 为 null（测试夹具不
         // stub getDataFolder）时禁用模式：全内存工作、零文件、零 NPE。
         File df = plugin.getDataFolder();
-        this.wordClaimJournal = new ClaimSettlementJournal(df == null ? null : df.toPath(),
+        Path dfPath = (df == null) ? null : df.toPath();
+        this.wordClaimJournal = new ClaimSettlementJournal(dfPath,
                 "word_claim_settlement_journal.txt", plugin.getLogger());
         for (int i = 0; i < claimStripeLocks.length; i++) {
             claimStripeLocks[i] = new Object();

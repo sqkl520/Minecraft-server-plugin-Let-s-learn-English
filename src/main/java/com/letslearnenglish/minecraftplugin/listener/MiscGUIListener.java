@@ -5,6 +5,7 @@ import com.letslearnenglish.minecraftplugin.core.GuiNavigationManager;
 import com.letslearnenglish.minecraftplugin.core.SoundManager;
 import com.letslearnenglish.minecraftplugin.core.progress.RewardEngine;
 import com.letslearnenglish.minecraftplugin.core.word.WordModes;
+import com.letslearnenglish.minecraftplugin.data.ClaimSettlementJournal;
 import com.letslearnenglish.minecraftplugin.data.PlayerDataStore;
 import com.letslearnenglish.minecraftplugin.data.repository.DailyChallengeRepository;
 import com.letslearnenglish.minecraftplugin.gui.DailyChallengeGUI;
@@ -580,9 +581,8 @@ public class MiscGUIListener implements Listener {
         // isSettled 在这里做第二道门。isSettled 是纯内存读（ConcurrentHashMap.contains，
         // 零 IO、不进 ioLock），健康场景恒 miss、行为零变化。
         // 刻意只加析取、不改既有语句结构 —— N10 lint 钉住了本方法的语句形状。
-        var journal = plugin.getBehavioralClaimJournal();
         if (paidButUnmarked.contains(claimKey)
-                || (journal != null && journal.isSettled(claimKey))) {
+                || (plugin.getBehavioralClaimJournal() != null && plugin.getBehavioralClaimJournal().isSettled(claimKey))) {
             // 不重开 GUI：重开只会把玩家送回一个仍显示"可领取"的按钮，形成点击循环。
             player.sendMessage(plugin.getMessageUtil().getPlayerMessage(player,
                     "daily.claimed"));
@@ -665,9 +665,8 @@ public class MiscGUIListener implements Listener {
                     // N9（行为挑战同构缺陷）：墓碑落盘 —— 同一条「钱已到账、台账未落」的欠账
                     // 跨重启可见（重启后新实例经上面的 isSettled 析取拦截重复发放）。
                     // record 幂等（已有墓碑直接返回）；写失败降级为纯内存 + SEVERE，不抛出。
-                    var journal = plugin.getBehavioralClaimJournal();
-                    if (journal != null) {
-                        journal.record(claimKey);
+                    if (plugin.getBehavioralClaimJournal() != null) {
+                        plugin.getBehavioralClaimJournal().record(claimKey);
                     }
                     player.sendMessage(claimMessage(player, "daily.reward-claimed", payout));
                     player.sendMessage(plugin.getMessageUtil().getPlayerMessage(player,
