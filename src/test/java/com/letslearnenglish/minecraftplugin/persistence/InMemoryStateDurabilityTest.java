@@ -6,10 +6,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyDouble;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -26,17 +30,16 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.logging.Logger;
-import java.util.stream.Stream;
 
 import org.bukkit.Bukkit;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.MockedStatic;
 
 import com.letslearnenglish.minecraftplugin.LetsLearnEnglish;
@@ -56,10 +59,11 @@ import net.milkbowl.vault.economy.Economy;
  *
  * <h2>本类的定位：诊断 + 门禁</h2>
  * <ol>
- *   <li><b>把缺陷写成 {@code @Disabled} 的期望断言</b> —— 摘掉注解即红，红的信息里带着
- *       实测值。刻意<b>不</b>写「断言现状 = 双发 / 集合只增」的绿测试：那会把缺陷固化成
+ *   <li><b>把缺陷写成期望断言（曾以 {@code @Disabled} 记录，摘掉注解即红，红的信息里带着
+ *       实测值）</b>。刻意<b>不</b>写「断言现状 = 双发 / 集合只增」的绿测试：那会把缺陷固化成
  *       契约（同 {@code DailyCapCrossServerTest} 的绿/红划分理由）。
- *       目前只剩 <b>N9</b> 一条（{@code pendingClaimLedgerWrites} 纯内存、无持久化）。</li>
+ *       三条现已全部收编：<b>N9</b> 已修（journal 载体收编，旗舰用例摘禁用转绿，
+ *       桩与断言零改动），N10 / N12 按下方各节收编。</li>
  *   <li><b>钉住审计报告说错、或修复后仍必须成立的事实</b>（绿测试）—— 尤其是 N9 的补写
  *       登记表<b>确实</b>会被午夜 rollover 清掉这一点（审计说「不清」，实测相反），
  *       以及 N12 的<b>结构性不可达</b>证据。</li>
@@ -135,6 +139,16 @@ class InMemoryStateDurabilityTest {
         private Player player;
         private Logger logger;
 
+        /**
+         * N9 收编后的「进程重启」媒介：journal 文件落在同一个 tempDir 里，两个
+         * {@code DailyChallengeManager} 实例（进程 A / 进程 B）共享它 —— 与既有手法
+         * 「新实例 + 同一个 DB mock 表达重启」叠加：内存态零共享，DB 态与文件态共享。
+         * 嵌套类局部（不外提）：N10 / N12 的兄弟用例不需要它，外提会让那些纯 lint
+         * 用例背上无意义的临时目录。
+         */
+        @TempDir
+        Path tempDir;
+
         @BeforeEach
         void setUp() {
             plugin = mock(LetsLearnEnglish.class);
@@ -157,6 +171,10 @@ class InMemoryStateDurabilityTest {
             when(plugin.getLogger()).thenReturn(logger);
             when(plugin.getEconomy()).thenReturn(economy);
             when(plugin.getProgressManager()).thenReturn(progressManager);
+            // N9 收编：journal 的数据目录指向本用例的 tempDir —— setUp 统一 stub 后，
+            // 既有三条内存绿契约（rolloverClears / quitKeeps / resetClears）在启用模式跑，
+            // Set 语义与断言次数不变，自然保持绿。
+            when(plugin.getDataFolder()).thenReturn(tempDir.toFile());
             when(configManager.getMainConfig()).thenReturn(mainConfig);
             when(progressManager.getRewardEngine()).thenReturn(rewardEngine);
             when(rewardEngine.isMoneyEnabled()).thenReturn(true);
@@ -175,35 +193,35 @@ class InMemoryStateDurabilityTest {
         }
 
         /**
-         * <b>缺陷记录（N9）</b>：「钱已发、台账没写进去」的欠账只存在于
-         * {@code pendingClaimLedgerWrites}（{@code ConcurrentHashMap}，无持久化）。
+         * <b>N9 已修（本批收编）</b>：「钱已发、台账没写进去」的欠账现落在
+         * {@code ClaimSettlementJournal}（{@code word_claim_settlement_journal.txt}，
+         * {@link com.letslearnenglish.minecraftplugin.data.ClaimSettlementJournal}）——
+         * 写失败降级为纯内存 + SEVERE，成功即原子落盘（{@code AtomicFileWriter.writeDurable}）。
          *
-         * <h2>为什么这条是 @Disabled 而不是绿测试</h2>
-         * 断言的是<b>期望</b>（一个挑战日最多发一次钱）。当前实现下它必红，红的实测值是 2 次。
-         * 写「现状 = 2 次」的绿测试等于把这个缺陷固化成契约。
-         *
-         * <h2>时间线</h2>
+         * <h2>时间线（修复后推演，进程 B 经共享 tempDir 的 journal 文件 load 欠账）</h2>
          * <ol>
          *   <li>进程 A：玩家完成全部挑战词 → 发 100 金币（Vault 转账成功）→ 写台账<b>失败</b>
-         *       → 内存位标记已付、{@code pendingClaimLedgerWrites} 登记该日期、一条 SEVERE；</li>
-         *   <li><b>进程重启</b>（新 {@code DailyChallengeManager} 实例 = 内存全空）；</li>
-         *   <li>玩家再答对任意一词 → 内存已付位空、DB 台账查不到、DB 里挑战词仍「全完成」
-         *       → 判定为 pending → <b>再发一次</b>。</li>
+         *       → 内存位标记已付、journal {@code record("uuid|2026-11-10")} 落盘、一条 SEVERE；</li>
+         *   <li><b>进程重启</b>（新 {@code DailyChallengeManager} 实例 = 内存全空）；
+         *       构造器从同一 tempDir 的 journal 文件逐行加载，墓碑重建进内存镜像；</li>
+         *   <li>玩家再答对任意一词 → {@code hasPendingWordRewardForDate}：retry（mark 仍
+         *       false，record 幂等）→ :1582 附近内存 miss → <b>journal 闸门 HIT</b>
+         *       → return false 不补发 → {@code depositCappedReward} 全程
+         *       {@code times(1)}。</li>
          * </ol>
          *
-         * <p>「进程重启」用<b>新实例 + 同一个 DB mock</b> 表达 —— 内存态零共享，DB 态共享，
-         * 这正是重启的最小等价物（同 {@code DailyCapCrossServerTest} 用两份
-         * {@code DatabaseManager} 表达「两个进程」的手法）。
+         * <p>「进程重启」用<b>新实例 + 同一个 DB mock + 同一个 tempDir</b> 表达 —— 内存态
+         * 零共享，DB 态与 journal 文件态共享，这正是重启的最小等价物（同
+         * {@code DailyCapCrossServerTest} 用两份 {@code DatabaseManager} 表达「两个进程」
+         * 的手法）。
          *
-         * <p><b>修复后请摘掉 {@code @Disabled}</b>：任何让欠账跨重启可见的修法
-         * （持久化对账标记 / 写台账重试直到成功 / 发钱前置台账位）都应让本用例转绿。
+         * <p><b>桩与断言自本用例诞生起零改动</b>：:208-210 的桩与下方两处
+         * {@code times(1)} / SEVERE 断言逐字符保留 —— 修的是生产代码，不是测试。
+         * <b>红队变异判别</b>：删掉 {@code hasPendingWordRewardForDate} 里的
+         * journal 闸门（ForDate 路径）→ 本用例回红 {@code times(2)}。
          */
-        @Disabled("已知残留（N9）：pendingClaimLedgerWrites 是纯内存 ConcurrentHashMap，"
-                + "进程重启即清空；「钱已发、台账没写」的欠账只剩一条 SEVERE 日志。"
-                + "修复方向：把补写清单持久化（同一张写不进去的表之外的对账载体），"
-                + "或改成「先写台账、后发钱」的幂等顺序。修好后摘掉本注解即可当回归用")
         @Test
-        @DisplayName("N9 缺陷记录：台账写失败 + 进程重启 → 同一挑战日重复发放")
+        @DisplayName("N9 已修：台账写失败 + 进程重启 → 同一挑战日不再重复发放")
         void ledgerWriteFailurePlusRestartPaysTwice() {
             stubUnsettledButCompleted(TODAY);
             // 台账始终写不进去（模拟持续性 DB 写故障）。
@@ -228,22 +246,22 @@ class InMemoryStateDurabilityTest {
                 // 重启后同一天玩家再答对一词 → 同一条判定链重跑。
                 processB.hasPendingWordRewardForDate(PLAYER_ID, TODAY);
 
-                // 期望：整日只发一次（desired behaviour）。当前实现下这里必红 ——
-                // Mockito 的失败信息会直接报出实际次数（Wanted 1 time but was 2 times）。
-                // 成因：进程 A 的付款只记在内存（台账写失败 + SEVERE 日志），重启后内存清空、
-                // DB 台账查不到、DB 里挑战词仍「全完成」→ 同一天再发一次。
-                // 见 pendingClaimLedgerWrites 的 javadoc 与 persistWordRewardClaim 的 SEVERE 文案。
-                // 修复后请摘掉本用例的 @Disabled。
+                // 期望：整日只发一次。修复前这里必红（Wanted 1 time but was 2 times）：
+                // 成因是进程 A 的付款只记在内存（台账写失败 + SEVERE 日志），重启后内存
+                // 清空、DB 台账查不到、DB 里挑战词仍「全完成」→ 同一天再发一次。
+                // 修复后：欠账落在共享 tempDir 的 journal 文件里，进程 B 构造时加载，
+                // hasPendingWordRewardForDate 的 journal 闸门命中 → 不补发。
+                // 红队变异判别：删掉 ForDate 路径的 journal 闸门 → 本用例回红 times(2)。
                 verify(rewardEngine, times(1)).depositCappedReward(player, WORD_REWARD);
             }
         }
 
         /**
-         * <b>绿测试</b>：补写登记表<b>确实</b>被午夜 rollover 清空 ——
+         * <b>绿测试</b>：补写欠账<b>确实</b>被午夜 rollover 清空 ——
          * 审计报告「午夜 rollover 只 {@code clearAllWordChallengeClaims}（清已付位），
-         * <b>不清</b> {@code pendingClaimLedgerWrites}」<b>与实测相反</b>
-         * （{@code clearAllWordChallengeClaims()} 的末尾确实有
-         * {@code pendingClaimLedgerWrites.clear()}）。
+         * <b>不清</b>欠账登记」<b>与实测相反</b>
+         * （{@code clearAllWordChallengeClaims()} 的末尾确实有 journal 的
+         * {@code clearAll()}；修复前是原内存 Set 的 {@code clear()}）。
          *
          * <p>探针选得讲究：不能在清理之后再用<b>同一天</b>触发
          * {@code hasPendingWordRewardForDate} —— 那样即使登记表没清，发钱路径本身也会再写
@@ -252,7 +270,7 @@ class InMemoryStateDurabilityTest {
          * {@code retryPendingClaimLedgerWrites}，观测是单义的。
          *
          * <p><b>变异判别</b>：删掉 {@code clearAllWordChallengeClaims()} 里的
-         * {@code pendingClaimLedgerWrites.clear()} → 第二次判定会多写一次 → 本用例变红。
+         * {@code wordClaimJournal.clearAll()} → 第二次判定会多写一次 → 本用例变红。
          */
         @Test
         @DisplayName("N9 契约：clearAllWordChallengeClaims() 会清空补写登记（rollover 后不再补写）")
@@ -284,9 +302,9 @@ class InMemoryStateDurabilityTest {
          *
          * <p>理由：补写登记是「欠账」，清了就没有任何机会闭合窗口；留着则玩家下次答对
          * （包括同一天重新上线后）就会补写成功，欠账窗口在重启前大多能关掉。
-         * 换言之 —— quit 保留登记表是 N9 的<b>唯一</b>缓解手段，删掉它只会让重复发钱更容易。
-         * 真正无缓解的只有「进程重启」，那由 {@link #ledgerWriteFailurePlusRestartPaysTwice()}
-         * 那条 @Disabled 记录。
+         * 换言之 —— quit 保留欠账是 N9 的<b>唯一</b>缓解手段（修复后该欠账的载体是
+         * journal 墓碑），删掉它只会让重复发钱更容易。真正无缓解的只有「进程重启」，
+         * 那由 {@link #ledgerWriteFailurePlusRestartPaysTwice()} 承接（已转绿）。
          *
          * <p><b>顺手核实审计提到的 reload 问题</b>：{@code /lea reload} 的 legacy 段
          * <b>不重建</b> {@code DailyChallengeManager}（{@code HotReloadManager.reloadAll()}
@@ -321,7 +339,7 @@ class InMemoryStateDurabilityTest {
          * 会被下一次补写重新插回去，玩家当天领不到奖（这是 reset 语义的一部分，非内存卫生）。
          *
          * <p><b>变异判别</b>：删掉 {@code resetPlayer} 里的
-         * {@code pendingClaimLedgerWrites.remove(playerId)} → 本用例变红。
+         * {@code wordClaimJournal.discardIf(前缀)} → 本用例变红。
          */
         @Test
         @DisplayName("N9 契约：resetPlayer 必须清补写登记（否则把删掉的已付行重新插回）")
@@ -342,6 +360,206 @@ class InMemoryStateDurabilityTest {
                 manager.hasPendingWordRewardForDate(PLAYER_ID, OTHER_DAY);
                 verify(databaseManager, times(1)).markDailyWordRewardClaimed(PLAYER_ID, TODAY);
             }
+        }
+
+        // ==================================================================
+        //  N9 收编后的五条 journal 用例（同嵌套类：复用 setUp 的 tempDir stub）
+        // ==================================================================
+
+        /**
+         * journal 条目的磁盘投影（同 setUp 的 tempDir；文件名与生产构造一致）。
+         * 供「文件里有/没有条目」的物理断言 —— 只看内存镜像的话，clearAll 写盘失败
+         * （降级）时测试会假绿。
+         */
+        private Path journalFile() {
+            return tempDir.resolve("word_claim_settlement_journal.txt");
+        }
+
+        /**
+         * {@link #ledgerWriteFailurePlusRestartPaysTwice()} 的进程 A 首段：发钱 + 台账写失败
+         * → 墓碑落盘。供跨用例复用。
+         */
+        private DailyChallengeManager payoutOnceWithLedgerFailure() {
+            stubUnsettledButCompleted(TODAY);
+            when(databaseManager.markDailyWordRewardClaimed(PLAYER_ID, TODAY)).thenReturn(false);
+            DailyChallengeManager manager = new DailyChallengeManager(plugin, wordManager);
+            try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)) {
+                bukkit.when(() -> Bukkit.getPlayer(PLAYER_ID)).thenReturn(player);
+                manager.hasPendingWordRewardForDate(PLAYER_ID, TODAY);
+            }
+            return manager;
+        }
+
+        /** journal 用例 1/5：rollover clearAll 后文件无条目、新实例（= 重启）不再命中。 */
+        @Test
+        @DisplayName("N9 journal：clearAll 清掉文件条目，重启后的新实例不再命中墓碑")
+        void journalRolloverClearsEntries() throws Exception {
+            DailyChallengeManager manager = payoutOnceWithLedgerFailure();
+            assertTrue(Files.isRegularFile(journalFile()),
+                    "发钱+台账写失败后 journal 文件必须已落盘喵 —— 懒创建失灵（N9 载体没在写）");
+
+            manager.clearAllWordChallengeClaims();
+            String content = Files.readString(journalFile(), StandardCharsets.UTF_8);
+            assertTrue(content.isBlank(),
+                    "clearAll 后 journal 文件必须重写为空喵 —— 只清内存不重写文件的话，"
+                            + "重启后的新实例会从文件里把已清掉的墓碑装回来（rollover 形同虚设）。"
+                            + "实测文件内容：" + content.strip());
+
+            // 新实例 = 重启：从（已空的）文件加载 → isSettled 不命中 → 该日仍是 pending。
+            DailyChallengeManager restarted = new DailyChallengeManager(plugin, wordManager);
+            try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)) {
+                bukkit.when(() -> Bukkit.getPlayer(PLAYER_ID)).thenReturn(player);
+                restarted.hasPendingWordRewardForDate(PLAYER_ID, TODAY);
+            }
+            // 墓碑已清 → 判定链走到「全完成且未付」→ 补发一次（rollover 后新一天的语义）。
+            verify(rewardEngine, times(2)).depositCappedReward(player, WORD_REWARD);
+        }
+
+        /** journal 用例 2/5：reset 按玩家隔离 —— A 可再领，B 的条目在文件与内存存活。 */
+        @Test
+        @DisplayName("N9 journal：resetPlayer 只清该玩家的墓碑，他玩家条目存活、不重发")
+        void journalResetIsPerPlayerScoped() throws Exception {
+            UUID otherPlayer = UUID.fromString("00000000-0000-0000-0000-000000000918");
+            stubUnsettledButCompleted(TODAY);
+            when(databaseManager.markDailyWordRewardClaimed(any(UUID.class), anyString()))
+                    .thenReturn(false);
+            when(databaseManager.isDailyWordRewardClaimed(eq(otherPlayer), anyString()))
+                    .thenReturn(false);
+            when(databaseManager.loadWordChallengeCompletion(eq(otherPlayer), anyString()))
+                    .thenReturn(DatabaseManager.WordChallengeCompletion.COMPLETED);
+            Player other = mock(Player.class);
+            when(other.getUniqueId()).thenReturn(otherPlayer);
+            when(other.isOnline()).thenReturn(true);
+
+            try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)) {
+                bukkit.when(() -> Bukkit.getPlayer(any(UUID.class))).thenAnswer(inv -> {
+                    UUID id = inv.getArgument(0);
+                    return PLAYER_ID.equals(id) ? player : other;
+                });
+
+                DailyChallengeManager manager = new DailyChallengeManager(plugin, wordManager);
+                // 双玩家各产生一笔「钱已发、台账没写」的欠账。
+                manager.hasPendingWordRewardForDate(PLAYER_ID, TODAY);
+                manager.hasPendingWordRewardForDate(otherPlayer, TODAY);
+                String content = Files.readString(journalFile(), StandardCharsets.UTF_8);
+                assertTrue(content.contains(PLAYER_ID.toString())
+                                && content.contains(otherPlayer.toString()),
+                        "两个玩家的墓碑都应已落盘喵。实测文件内容：\n" + content);
+
+                // reset 只清 A：A 可再领（闸门放行 → 补发），B 不受影响。
+                manager.resetPlayer(PLAYER_ID);
+                manager.hasPendingWordRewardForDate(PLAYER_ID, TODAY);
+                verify(rewardEngine, times(2)).depositCappedReward(player, WORD_REWARD);
+                verify(rewardEngine, times(1)).depositCappedReward(other, WORD_REWARD);
+
+                // B 的墓碑在文件与内存都活着：同日再判 → 闸门命中 → 不补发。
+                manager.hasPendingWordRewardForDate(otherPlayer, TODAY);
+                verify(rewardEngine, times(1)).depositCappedReward(other, WORD_REWARD);
+                content = Files.readString(journalFile(), StandardCharsets.UTF_8);
+                assertTrue(content.contains(otherPlayer.toString()),
+                        "B 的墓碑必须仍在文件里喵（reset 只按玩家裁剪，不整文件清空）。\n"
+                                + "实测文件内容：\n" + content);
+            }
+        }
+
+        /** journal 用例 3/5：quit（unloadPlayer）不清墓碑 —— 条目存活且可继续补写。 */
+        @Test
+        @DisplayName("N9 journal：unloadPlayer（quit）后墓碑仍在，补写链继续闭合欠账")
+        void journalSurvivesQuit() throws Exception {
+            DailyChallengeManager manager = payoutOnceWithLedgerFailure();
+
+            manager.unloadPlayer(PLAYER_ID); // quit：清当日缓存，刻意不碰 journal
+
+            String content = Files.readString(journalFile(), StandardCharsets.UTF_8);
+            assertTrue(content.contains(PLAYER_ID + "|" + TODAY),
+                    "quit 后墓碑必须仍在文件里喵 —— 清了就没有任何机会闭合欠账窗口"
+                            + "（quitKeeps 语义的 journal 版）。实测文件内容：\n" + content.strip());
+
+            // DB 恢复 → 补写成功 → 墓碑被消化（discard）→ 台账有行、文件条目消失。
+            when(databaseManager.markDailyWordRewardClaimed(PLAYER_ID, TODAY)).thenReturn(true);
+            try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)) {
+                bukkit.when(() -> Bukkit.getPlayer(PLAYER_ID)).thenReturn(player);
+                manager.hasPendingWordRewardForDate(PLAYER_ID, OTHER_DAY); // 只触发补写钩子
+            }
+            verify(databaseManager, times(2)).markDailyWordRewardClaimed(PLAYER_ID, TODAY);
+            content = Files.readString(journalFile(), StandardCharsets.UTF_8);
+            assertFalse(content.contains(PLAYER_ID + "|" + TODAY),
+                    "补写成功后墓碑必须从文件里消化掉喵 —— 留着会让闸门在 DB 台账之外"
+                            + "永久拒付该日（墓碑比台账长寿 = 假「已付」）。实测：\n" + content.strip());
+        }
+
+        /** journal 用例 4/5：isWordRewardPaidToday 在重启后经 journal 命中「已付」。 */
+        @Test
+        @DisplayName("N9 journal：重启后 isWordRewardPaidToday 经 journal 命中已付（纯内存中间位）")
+        void isWordRewardPaidTodaySeesJournaledPayoutAfterRestart() {
+            // 刻意用真实「今天」而不是硬编码 TODAY：isWordRewardPaidToday 内部取
+            // LocalDate.now()，墓碑日期必须与它同日才会命中（旗舰用例的 2026-11-10 墓碑
+            // 在这条判定里永远 miss —— 那是 ForDate 闸门的用例，不是本条的）。
+            String today = LocalDate.now().toString();
+            stubUnsettledButCompleted(today);
+            when(databaseManager.markDailyWordRewardClaimed(PLAYER_ID, today)).thenReturn(false);
+            DailyChallengeManager processA = new DailyChallengeManager(plugin, wordManager);
+            try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)) {
+                bukkit.when(() -> Bukkit.getPlayer(PLAYER_ID)).thenReturn(player);
+                processA.hasPendingWordRewardForDate(PLAYER_ID, today);
+            }
+
+            // 进程 A 确实查过 DB（前置事实，钉住）。
+            verify(databaseManager, times(1)).isDailyWordRewardClaimed(PLAYER_ID, today);
+            // 重启前清除调用历史，never() 仅约束重启后的判定链。
+            clearInvocations(databaseManager);
+
+            // 重启：新实例从共享 tempDir 的文件加载墓碑；内存与 DB 都没有该日的已付记录。
+            DailyChallengeManager restarted = new DailyChallengeManager(plugin, wordManager);
+            assertTrue(restarted.isWordRewardPaidToday(PLAYER_ID),
+                    "重启后 isWordRewardPaidToday 必须经 journal 命中喵 —— 内存空 + DB 台账"
+                            + "写失败没有行，没有这一中间位就会把已付日误判成未付"
+                            + "（isWordRewardPaidToday 的消费方会据此重复发放/重复提示）");
+            // 且 DB 判定被短路：journal 命中后不再回查（纯内存中间位插在 DB 读之前）。
+            verify(databaseManager, never()).isDailyWordRewardClaimed(PLAYER_ID, today);
+        }
+
+        /** journal 用例 5/5：dataFolder 未 stub（null）→ 全内存禁用模式，零 NPE、零文件。 */
+        @Test
+        @DisplayName("N9 journal：dataFolder=null 的禁用模式全内存工作，零 NPE、零文件")
+        void nullDataFolderFallsBackToPureMemory() throws Exception {
+            // 局部新建 mock plugin，不 stub getDataFolder（mock 默认返回 null）——
+            // 与 setUp 的统一 stub 隔离：本用例专测禁用模式。
+            LetsLearnEnglish barePlugin = mock(LetsLearnEnglish.class);
+            when(barePlugin.getDatabaseManager()).thenReturn(databaseManager);
+            when(barePlugin.getConfigManager()).thenReturn(configManager);
+            when(barePlugin.getMessageUtil()).thenReturn(messageUtil);
+            when(barePlugin.getLogger()).thenReturn(logger);
+            when(barePlugin.getEconomy()).thenReturn(economy);
+            when(barePlugin.getProgressManager()).thenReturn(progressManager);
+
+            DailyChallengeManager manager = new DailyChallengeManager(barePlugin, wordManager);
+            stubUnsettledButCompleted(TODAY);
+            when(databaseManager.markDailyWordRewardClaimed(PLAYER_ID, TODAY)).thenReturn(false);
+
+            try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)) {
+                bukkit.when(() -> Bukkit.getPlayer(PLAYER_ID)).thenReturn(player);
+                // 全链零 NPE：发钱 + 台账写失败（record 降级为纯内存）→ rollover 全清
+                // （对不存在文件的 clearAll 也不抛）→ reset（discardIf 空裁剪）。
+                manager.hasPendingWordRewardForDate(PLAYER_ID, TODAY);
+                manager.clearAllWordChallengeClaims();
+                manager.resetPlayer(PLAYER_ID);
+            }
+            // 禁用模式不得产生任何文件（journalFile() 在 tempDir 下 —— 若构造器把
+            // null 目录解析成了别的东西，写盘会落在用户目录，这里探不到，故同时断言
+            // 本进程闸门行为正常，证明 journal 对象本身活着）。
+            assertFalse(Files.exists(journalFile()),
+                    "dataFolder=null（禁用模式）不得在共享 tempDir 产生 journal 文件喵");
+
+            // 重启后（新实例）无文件可加载 → 墓碑丢失 —— 这正是禁用模式的如实语义：
+            // 与修复前的行为持平，不因禁用模式引入「内存墓碑跨进程复活」的假象。
+            DailyChallengeManager restarted = new DailyChallengeManager(barePlugin, wordManager);
+            try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)) {
+                bukkit.when(() -> Bukkit.getPlayer(PLAYER_ID)).thenReturn(player);
+                restarted.hasPendingWordRewardForDate(PLAYER_ID, TODAY);
+            }
+            // 墓碑丢失 → 判定链照旧走到「全完成且未付」→ 补发（与修复前一致的方向）。
+            verify(rewardEngine, times(2)).depositCappedReward(player, WORD_REWARD);
         }
     }
 

@@ -3,11 +3,14 @@ package com.letslearnenglish.minecraftplugin.util;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -89,6 +92,68 @@ public final class AtomicFileWriter {
             // content.get() 的序列化异常（如 YAML 里有不可序列化的对象）也落在这里：
             // 它与写盘失败对调用方是同一件事 —— 没写出去，目标保持原样。
             logger.log(Level.SEVERE, "Failed to write temporary config file " + tmp, e);
+            tmpCleanup.accept(tmp);
+            return false;
+        }
+
+        return moveIntoPlace(tmp, absolute, logger, tmpCleanup);
+    }
+
+    /**
+     * 原子写 + force：与 {@link #write(Path, Supplier, Logger)} 同构，唯一差异是临时文件
+     * 走 {@link FileChannel} 写入并在关闭前 {@code force(true)}（数据 + 元数据都刷盘）。
+     *
+     * <h2>为什么 {@code write} 不够（N9 台账落盘的诉求）</h2>
+     * <p>{@code write} 的成功语义是「rename 完成后内容在<b>页缓存</b>里与 content 逐字节
+     * 一致」—— 对配置文件足够：掉电后最坏回到旧配置（旧文件本来就在盘上，rename 只改
+     * 目录项，旧数据块不会因掉电丢失）。但「欠账墓碑」这类<b>新增</b>条目没有旧版本可回退：
+     * 记录「钱已发」的 journal 文件若在 rename 后、页缓存刷盘前掉电，磁盘上可能出现
+     * 「目录项指向新文件、数据块未写」的空文件（ext4 的 auto_da_alloc 只在
+     * close→rename 序列上部分缓解，不构成契约）。重启后墓碑丢失 = 同一挑战日重复发钱，
+     * 这正是该文件存在的唯一目的，因此这里买 {@code force(true)}：成功返回时内容已过
+     * 硬盘（或已过磁盘自身的易失缓存，与 SQLite 的 {@code synchronous=NORMAL} 同一档位）。
+     *
+     * <h2>契约</h2>
+     * 与 {@code write} 完全一致：成功 → 目标文件内容与 {@code content} 逐字节一致且不留
+     * {@code .tmp}；失败 → 返回 {@code false}，目标文件一个字节不动，尽力清理 {@code .tmp}。
+     * 掉电 × rename 的毫秒级窗口（force 完成到 rename 完成之间进程死亡）仍存在，
+     * 由调用方的降级语义兜底，本方法不承诺消除。
+     *
+     * <h2>线程</h2>
+     * <p>与 {@code write} 同：同一 {@code target} 的并发写不在契约内（调用方需自行串行化，
+     * 见 {@code ClaimSettlementJournal} 的 ioLock 纪律）。
+     *
+     * @param target  目标文件（父目录不存在会被创建）
+     * @param content 文件内容（在 try 内求值 —— 序列化异常与写盘异常同一处理路径）
+     * @param logger  失败日志落点
+     * @return {@code true} 已落盘（含 force）；{@code false} 失败且目标文件保持原样
+     */
+    public static boolean writeDurable(Path target, Supplier<String> content, Logger logger) {
+        return writeDurable(target, content, logger, tmp -> deleteQuietly(tmp, logger));
+    }
+
+    /** @see #writeDurable(Path, Supplier, Logger)；tmpCleanup 语义与 write 的四参重载相同。 */
+    public static boolean writeDurable(Path target, Supplier<String> content, Logger logger,
+                                       Consumer<Path> tmpCleanup) {
+        Path absolute = target.toAbsolutePath();
+        if (!ensureParentDirectory(absolute, logger)) {
+            return false;
+        }
+
+        Path tmp = Path.of(absolute + TMP_SUFFIX);
+        try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            byte[] bytes = content.get().getBytes(StandardCharsets.UTF_8);
+            ByteBuffer buf = ByteBuffer.wrap(bytes);
+            while (buf.hasRemaining()) {
+                ch.write(buf);
+            }
+            // force(true)：数据 + 元数据（含文件长度）都刷。size() 写在元数据里，
+            // 只 force(false) 的话掉电后文件可能以「长度 0 / 长度对但内容是洞」的形态存活。
+            ch.force(true);
+        } catch (IOException | RuntimeException e) {
+            // content.get() 的序列化异常与 write 同处理：没写出去，目标保持原样。
+            logger.log(Level.SEVERE, "Failed to write durable temporary file " + tmp, e);
             tmpCleanup.accept(tmp);
             return false;
         }

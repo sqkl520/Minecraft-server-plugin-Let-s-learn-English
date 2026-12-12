@@ -126,6 +126,15 @@ public class AdminCommandHandler {
         // 表"的风险，放在 deletePlayerData 之前只是保持与其他 unload 一致的时序纪律。
         plugin.getDailyChallengeManager().resetPlayer(playerId);
 
+        // N9（行为挑战同构缺陷）：deletePlayerData 删掉 daily_challenges 的 claimed 位后，
+        // journal 里「钱已到账、台账未落」的墓碑必须一起清 —— 否则该玩家当日再点领奖，
+        // MiscGUIListener 的 isSettled 闸门会用陈旧墓碑拒付（DB 已删行、按钮却提示已领取，
+        // 当天领不到奖）。与上一行同序：内存/文件清理先于删表（deletePlayerData 在下方）。
+        // 前缀 = uuid + "|"，只清该玩家的墓碑（与 MiscGUIListener 的 claimKey 前半段同构）。
+        if (plugin.getBehavioralClaimJournal() != null) {
+            plugin.getBehavioralClaimJournal().resetSettlementDebt(playerId);
+        }
+
         // R5-DC-02（round6）：日限账本也必须一起归零。deletePlayerData 现在会删
         // daily_coin_counters 的行（DB 侧），但 RewardEngine.todayCoinsCache 是进程内
         // 状态，删表碰不到它；而该表自 F-09-02 起是日限的写穿真源 —— 内存不清、表已删，

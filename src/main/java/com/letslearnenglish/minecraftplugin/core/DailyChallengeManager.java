@@ -5,6 +5,7 @@ import com.letslearnenglish.minecraftplugin.core.progress.RewardEngine;
 import com.letslearnenglish.minecraftplugin.core.word.Word;
 import com.letslearnenglish.minecraftplugin.core.word.WordBank;
 import com.letslearnenglish.minecraftplugin.core.word.WordManagerImpl;
+import com.letslearnenglish.minecraftplugin.data.ClaimSettlementJournal;
 import com.letslearnenglish.minecraftplugin.data.DatabaseManager;
 import com.letslearnenglish.minecraftplugin.data.repository.DailyChallengeRepository;
 import com.letslearnenglish.minecraftplugin.util.MessageUtil;
@@ -156,28 +157,46 @@ public class DailyChallengeManager {
     private final Map<UUID, DailyWordChallengeState> dailyWordStateCache = new ConcurrentHashMap<>();
 
     /**
-     * R11：<b>台账写失败的重试登记</b>（player → 待补写的挑战日集合）。
+     * R11 → N9 收编：<b>台账写失败欠账的载体</b>（player|date 墓碑）。
      *
-     * <p><b>为什么需要它</b>：{@code markDailyWordRewardClaimed} 现在是
+     * <p><b>背景（R11 的失败方向）</b>：{@code markDailyWordRewardClaimed} 是
      * {@code boolean}，失败方向是「<b>钱已发出、台账没写进去</b>」。此时若什么都不做，
      * 该玩家当天"已付"只存在于内存，重启后 DB 台账查不到、挑战词在 DB 里仍是"全完成"
      * → 同一天<b>再发一次</b>（多给），是真实的经济损失。而"多发一次"比"玩家白干"
      * 轻，故<b>绝不回滚已发出的钱</b>（见 {@link #persistWordRewardClaim}）。
      *
-     * <p>能做的补偿只有两条：① 一条 SEVERE 日志（唯一跨重启的现场）；② 本登记表 ——
-     * 只要数据库在重启前恢复，玩家下一次答对（任意词）时补写即闭合窗口。补写是
-     * {@code INSERT OR IGNORE} 幂等语句，重复写只影响 0 行，零副作用。
+     * <p><b>载体为什么是 {@link ClaimSettlementJournal}（本地文件墓碑）而不是原内存 Set</b>：
+     * 原实现把欠账登记在纯内存 ConcurrentHashMap 里，进程重启即清空 —— 欠账只剩一条
+     * SEVERE 日志，同一挑战日在重启后可重复发钱（N9）。能承载它的位置只有两处：
+     * 同一张写不进去的 DB 表（自指，写不进），或 DB 之外的文件。落库不可行之外还有一条
+     * 具体机制：<b>为什么不写同库另一张表</b> —— 台账写失败最常见的形态就是连接级故障
+     * （{@code DatabaseManager.getConnection()} 抛 UNAVAILABLE 代理 / 抛检查异常），
+     * 那一刻<b>同库的任何表</b>都拿不到可用连接，「写另一张表」与「写台账」死在同一步。
+     * 墓碑因此落在与数据库独立的故障域：本地文件（{@code AtomicFileWriter.writeDurable}
+     * 原子写 + force）。注意它<b>不是第二真相源</b>：一切健康场景下 DB 台账仍是唯一
+     * "已付"真相，journal 只在 DB 写不进去的窗口里产生条目、只在 DB 判定 miss 后被问
+     * （见各判定闸门），DB 恢复后由补写钩子把墓碑转写成台账行 —— 语义是「故障窗口的
+     * 墓碑缓存」，A2 当年否决的「第二真相源 + 对账复杂度」不适用于本设计。
      *
-     * <p><b>为什么不写一个持久化的"对账标记"</b>：持久化的地方就是那张写不进去的表 ——
-     * 写失败时无处可写。除此之外唯一的跨界载体只有服务端日志。
+     * <p><b>残余窗口（如实登记，别把收窄读成消除）</b>：record 落盘失败会降级为纯内存
+     * （SEVERE），deposit 成功到 journal 落盘完成之间的进程死亡同样丢墓碑 —— 那些情形下
+     * 重启后仍可能同日重复发钱。失败面从「每次 DB 写失败」收窄为「DB 写失败 × 文件写
+     * 也失败 / 落盘前进程死亡」的与条件。多子服共享 MySQL 时，<b>他服看不到本服的
+     * journal 文件</b>，跨服防双发仍且仅由 DB 台账承担 —— 暴露面与修复前持平。
      *
-     * <p>有界性：每人每天最多 1 个日期（集合去重），午夜 rollover 由
-     * {@link #clearAllWordChallengeClaims()} 全清，{@code /lea reset} 由
-     * {@link #resetPlayer(UUID)} 清除（<b>必须清</b>：reset 已删台账行，再补写会把
-     * 刚删掉的"已付"重新插回去，让该玩家当天领不到奖）。与
-     * {@link #wordChallengeClaimedDates} 同一线程纪律。
+     * <p><b>有界性与生命周期</b>：条目只在写失败窗口产生，四个出口消化 —— ① 补写成功
+     * （{@link #persistWordRewardClaim} 里 {@code written == true} 后
+     * {@code journal.discard(playerId + "|" + date)}）；② 午夜 rollover 全清
+     * （{@link #clearAllWordChallengeClaims} → {@code clearAll()}，文件一并重写为空）；
+     * ③ {@code /lea reset} 按玩家清（{@link #resetPlayer} → {@code discardIf(前缀)}）；
+     * ④ quit <b>不清</b>（{@link #unloadPlayer} 不碰它）—— 与原内存 Set 的 quitKeeps
+     * 语义一致：清了就没有任何机会闭合窗口。
+     *
+     * <p><b>为什么在构造器里初始化而不是字段初始化器</b>：字段初始化器在构造器体之前执行，
+     * 那一刻 {@code plugin} 还没赋值 —— 字段初始化器里调 {@code plugin.getDataFolder()}
+     * 是必 NPE 的写法。
      */
-    private final Map<UUID, Set<String>> pendingClaimLedgerWrites = new ConcurrentHashMap<>();
+    private final ClaimSettlementJournal wordClaimJournal;
 
     /**
      * R7-B ③：单词挑战的 per-player 当日缓存体。
@@ -304,6 +323,11 @@ public class DailyChallengeManager {
         // M8 附带 + F1-10：已领取标记（Phase 1 流 C 在用，不能删），换线程安全实现。
         // L18：Set<UUID> → Map<UUID, Set<String>>，按挑战日记录"已付"，见字段 javadoc。
         this.wordChallengeClaimedDates = new ConcurrentHashMap<>();
+        // N9：欠账墓碑的跨重启载体（见字段 javadoc）。dataFolder 为 null（测试夹具不
+        // stub getDataFolder）时禁用模式：全内存工作、零文件、零 NPE。
+        File df = plugin.getDataFolder();
+        this.wordClaimJournal = new ClaimSettlementJournal(df == null ? null : df.toPath(),
+                "word_claim_settlement_journal.txt", plugin.getLogger());
         for (int i = 0; i < claimStripeLocks.length; i++) {
             claimStripeLocks[i] = new Object();
         }
@@ -1090,11 +1114,12 @@ public class DailyChallengeManager {
     public void resetPlayer(UUID playerId) {
         dailyWordStateCache.remove(playerId);
         wordChallengeClaimedDates.remove(playerId);
-        // R11：<b>必须</b>连"失败待补写"一起清 —— reset 已经删掉
-        // daily_word_reward_claims 里该玩家的行（见方法 javadoc），若保留补写登记，
-        // 下一次答对会把刚删掉的"已付"重新插回去，玩家当天刷满词挑战也领不到奖 ——
-        // 正是本方法 javadoc 描述的那个缺陷换个位置复发。
-        pendingClaimLedgerWrites.remove(playerId);
+        // R11 → N9 收编版：<b>必须</b>连"失败待补写"的墓碑一起清 —— reset 已经删掉
+        // daily_word_reward_claims 里该玩家的行（见方法 javadoc），若保留墓碑，
+        // 下一次答对（retry 补写链枚举 journal）会把刚删掉的"已付"重新插回去，
+        // 玩家当天刷满词挑战也领不到奖 —— 正是本方法 javadoc 描述的那个缺陷换个位置复发。
+        // 前缀 = playerUuid + "|"，只清该玩家的条目（他玩家的墓碑不动）。
+        wordClaimJournal.discardIf(playerId + "|");
     }
 
     /**
@@ -1116,7 +1141,12 @@ public class DailyChallengeManager {
         // 只取一次「今天」：跨午夜瞬间两次 LocalDate.now() 可能落在不同日期，
         // 那会让内存判定查今日、DB 判定查昨日（或反之），得出自相矛盾的结论。
         String today = LocalDate.now().toString();
+        // N9：journal 墓碑插中间 —— 纯内存查询（零 IO），DB 判定保持在最后一路
+        //（isDailyWordRewardClaimed 仍是 MainThreadIoContractTest 名单里的主线程读，
+        // 本行不触发该名单：journal.isSettled 是 ConcurrentHashMap.contains）。
+        // 墓碑只在「DB 台账写不进去」的窗口存在，健康场景下恒 miss、行为零变化。
         return isWordChallengeClaimedOn(playerId, today)
+                || wordClaimJournal.isSettled(playerId + "|" + today)
                 || plugin.getDatabaseManager().isDailyWordRewardClaimed(playerId, today);
     }
 
@@ -1153,6 +1183,15 @@ public class DailyChallengeManager {
         if (state.rewardPaid) {
             // 缓存已确认写过台账（markDailyWordRewardClaimed 之后置位）→ 等价原 DB 命中。
             markWordChallengeClaimedOn(playerId, today); // 回填内存，后续走快路径
+            return false;
+        }
+        // N9：journal 墓碑闸门 —— 插在 DB 判定之前，不改既有判定顺序。墓碑只在
+        // 「台账写失败」窗口存在（persistWordRewardClaim 的失败分支 record），健康场景
+        // 恒 miss（一次 ConcurrentHashMap.contains，零 IO）。命中即「该日钱已发、只是
+        // 台账没写进去」—— 本进程重启后内存已空、DB 台账 miss，没有这道门就是同日
+        // 重复发钱（N9 本体）。位置刻意在 isDailyWordRewardClaimed 之前：连接级故障时
+        // DB 查询本身会失败/降级，墓碑是那一刻唯一可用的"已付"信号。
+        if (wordClaimJournal.isSettled(playerId + "|" + today)) {
             return false;
         }
         // 注意：rewardPaid 为 false 有两种含义 —— "确认未付"与"查询失败" —— 两者都
@@ -1292,8 +1331,9 @@ public class DailyChallengeManager {
      *   <li>记一条 <b>SEVERE</b>（{@link DatabaseManager#markDailyWordRewardClaimed} 的
      *       WARNING 附堆栈只是数据层现场；SEVERE 这一条带玩家与日期，并明写"重启后可能
      *       同日重复发放"，是唯一跨重启的线索）；</li>
-     *   <li>把 {@code claimDate} 登记进 {@link #pendingClaimLedgerWrites} —— 数据库恢复后
-     *       玩家下一次答对（任意词）或下次发奖即补写，窗口在重启前大多能闭合；</li>
+     *   <li>把 {@code claimDate} 的墓碑记进 {@link #wordClaimJournal}（N9 收编后的跨重启
+     *       载体）—— 数据库恢复后玩家下一次答对（任意词）或下次发奖即补写，补写成功后
+     *       墓碑被消化，窗口在重启前后都能闭合；</li>
      *   <li>内存位照旧标记（调用方做），所以本进程内不会重复发。</li>
      * </ol>
      *
@@ -1317,20 +1357,16 @@ public class DailyChallengeManager {
                     "Reward ledger write threw for " + playerId + " / " + claimDate, e);
         }
         if (written) {
-            Set<String> pending = pendingClaimLedgerWrites.get(playerId);
-            if (pending != null) {
-                pending.remove(claimDate);
-                if (pending.isEmpty()) {
-                    pendingClaimLedgerWrites.remove(playerId, pending);
-                }
-            }
+            // N9：台账补写成功 → journal 墓碑使命完成，按玩家+日期消化掉。
+            //（键形态与失败分支 record 的完全一致；discard 幂等，原本就没有墓碑时零副作用。）
+            wordClaimJournal.discard(playerId + "|" + claimDate);
             return true;
         }
 
-        // 岗位 ②：登记补写（有界：每人每天最多 1 个日期，午夜 rollover 全清）。
-        pendingClaimLedgerWrites
-                .computeIfAbsent(playerId, k -> ConcurrentHashMap.newKeySet())
-                .add(claimDate);
+        // 岗位 ②（N9 收编版）：登记墓碑到 journal —— 跨重启载体（原实现登记在纯内存
+        // Set，进程重启即丢 = N9 本体）。失败降级为纯内存 +
+        // SEVERE（见 ClaimSettlementJournal.record 的 javadoc），绝不抛出。
+        wordClaimJournal.record(playerId + "|" + claimDate);
         // 岗位 ①：SEVERE。文案里必须同时有"钱已发"与"重启后可能重复发放"两个事实 ——
         // 运维据此判断是否需要人工补 INSERT，而不是去查"玩家是不是没拿到钱"。
         plugin.getLogger().severe("Daily word challenge reward ledger write FAILED for "
@@ -1352,17 +1388,29 @@ public class DailyChallengeManager {
      * <p>调用点有两个：{@link #onWordCorrect} 的入口（任意答对都试一次 —— 包括非挑战词，
      * 因为 {@link #onWordCorrect} 的注释已明确"重试答案可能不在挑战词集合内"）与
      * {@link #hasPendingWordRewardForDate} 的补发前。两处都不改变既有判定语义 ——
-     * 补写成功后登记表变空，下次调用是零开销的 map miss。
+     * 补写成功后墓碑被消化（{@code journal.discard}），下次调用是零开销的空遍历。
+     *
+     * <p><b>N9 收编后的取数源</b>：journal 内存镜像里该玩家的全部条目（snapshot）。
+     * 进程重启后镜像从磁盘文件重建（构造器逐行加载），所以「重启前登记的欠账」在
+     * 重启后仍会在这里被枚举到 —— 这是补写链扛过重启的机制。取数走 journal 的
+     * 前缀谓词（{@code discardIf} 同款判据）：条目形态统一为 {@code playerUuid|date}。
      *
      * @param playerId 玩家
      */
     private void retryPendingClaimLedgerWrites(UUID playerId) {
-        Set<String> pending = pendingClaimLedgerWrites.get(playerId);
-        if (pending == null || pending.isEmpty()) {
+        String prefix = playerId + "|";
+        List<String> pending = new ArrayList<>();
+        wordClaimJournal.forEachEntry(key -> {
+            if (key.startsWith(prefix)) {
+                pending.add(key.substring(prefix.length()));
+            }
+        });
+        if (pending.isEmpty()) {
             return;
         }
-        // 拷贝后再遍历：persistWordRewardClaim 成功时会在同一集合上 remove。
-        for (String date : new ArrayList<>(pending)) {
+        // 拷贝后遍历：persistWordRewardClaim 成功时会把对应墓碑 discard（补写是幂等的
+        // INSERT OR IGNORE，重复补写影响 0 行；日期重复的条目由 journal 的 Set 语义去重）。
+        for (String date : pending) {
             persistWordRewardClaim(playerId, date);
         }
     }
@@ -1532,11 +1580,13 @@ public class DailyChallengeManager {
     public void clearAllWordChallengeClaims() {
         wordChallengeClaimedDates.clear();
         dailyWordStateCache.clear();
-        // R11：失败待补写登记同样"全清"。理由：跨天后这些日期已不是"今天"，
-        // 补写它们的价值只剩"给未来的自己留一条已付记录"；而保住它们的代价是
-        // 补写逻辑要理解"哪天该补" —— 语义复杂度不值得。真发生了跨日写失败，
-        // SEVERE 日志已经是可追溯的现场（见 persistWordRewardClaim）。
-        pendingClaimLedgerWrites.clear();
+        // R11 → N9 收编版：失败待补写的墓碑同样"全清"（journal 文件一并重写为空）。
+        // 理由与原内存 Set 的 clear 相同：跨天后这些日期已不是"今天"，补写它们的价值只剩
+        // "给未来的自己留一条已付记录"；而保住它们的代价是补写逻辑要理解"哪天该补" ——
+        // 语义复杂度不值得。真发生了跨日写失败，SEVERE 日志已经是可追溯的现场（见
+        // persistWordRewardClaim）。clearAll 同时是 journal 条目的有界性出口（见字段
+        // javadoc：正常寿命不超过一天）。
+        wordClaimJournal.clearAll();
     }
 
     /**
@@ -1581,6 +1631,15 @@ public class DailyChallengeManager {
         // rollover 延迟时玩家可能已在同一进程内领过今日奖励，那与昨日是否已付无关。
         if (isWordChallengeClaimedOn(playerId, date)) {
             return false; // 该日已付，无 pending
+        }
+        // N9：journal 墓碑闸门 —— 位置在 retry（补写尝试，可能已把墓碑转写成台账行）
+        // 之后、DB 台账判定之前。语义与 hasPendingWordReward 的同款闸门一致：墓碑只在
+        // 「台账写失败」窗口存在，命中即「该日钱已发、DB 台账没有行」—— 本进程重启后
+        // （旗舰用例的进程 B）内存空 + DB miss，没有这道门就会同日重复补发。
+        // 幂等性：retry 补写成功时已 discard 该墓碑（persistWordRewardClaim 的成功分支），
+        // 这里不会再被陈旧墓碑挡住补发机会。
+        if (wordClaimJournal.isSettled(playerId + "|" + date)) {
+            return false; // 该日已付（journal 墓碑；DB 台账写失败窗口的跨重启载体）
         }
         if (plugin.getDatabaseManager().isDailyWordRewardClaimed(playerId, date)) {
             return false; // 该日已付（DB 真源；重启后内存清空亦不重复补发）
