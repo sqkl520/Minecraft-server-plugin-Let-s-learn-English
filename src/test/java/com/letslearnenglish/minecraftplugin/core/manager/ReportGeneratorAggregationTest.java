@@ -2,8 +2,10 @@ package com.letslearnenglish.minecraftplugin.core.manager;
 
 import com.letslearnenglish.minecraftplugin.LetsLearnEnglish;
 import com.letslearnenglish.minecraftplugin.config.ConfigManager;
+import com.letslearnenglish.minecraftplugin.core.achievement.AchievementManager;
 import com.letslearnenglish.minecraftplugin.core.word.WordManagerImpl;
 import com.letslearnenglish.minecraftplugin.data.DatabaseManager;
+import com.letslearnenglish.minecraftplugin.data.PlayerDataStore;
 import org.bukkit.Server;
 import org.bukkit.command.ConsoleCommandSender;
 import org.bukkit.configuration.file.FileConfiguration;
@@ -84,10 +86,12 @@ class ReportGeneratorAggregationTest {
     private YamlConfiguration mainCfg;
     private ConsoleCommandSender sender;
     private AtomicReference<String> sent;
+    /** 与 {@code generator} 同源的 plugin 替身：快照路径用例对它补桩（getPlayerDataStore / getAchievementManager）。 */
+    private LetsLearnEnglish plugin;
 
     @BeforeEach
     void setUp() throws Exception {
-        LetsLearnEnglish plugin = mock(LetsLearnEnglish.class);
+        plugin = mock(LetsLearnEnglish.class);
         Logger logger = Logger.getLogger("ReportGeneratorAggregationTest-" + System.nanoTime());
         logger.setUseParentHandlers(false);
         when(plugin.getLogger()).thenReturn(logger);
@@ -640,6 +644,95 @@ class ReportGeneratorAggregationTest {
                 "应走 report.failed（而不是照常生成）。实际回执：\n" + sent.get());
         assertFalse(sent.get().contains("MSG:report.generated"),
                 "不得出现「报告已保存」");
+    }
+
+    /**
+     * PAPI 三态化（本批缺陷修复）：在线快照的 stats 段处于「读失败空壳」
+     * （{@code isStatsUnloaded}）或成就 IfKnown 为 null 时，{@code readSnapshot}
+     * 必须返回 null → 累计节全部走<b>库内直查回退</b>，而不是把空壳假 0 盖进
+     * {@code Math.max}。
+     *
+     * <p>构造：目标在线（{@code snapshotReady=true}）+ mock 的 PlayerDataStore /
+     * AchievementManager（readSnapshot 是快照路径，真库不管这条线）。库内直查的
+     * 真实值已用 {@code insertPlayerData} 落库 —— 若回退失效（空壳假 0 进入
+     * {@code Math.max}），累计答对/会话/得分会被拉成 0，断言红。
+     */
+    @Test
+    @DisplayName("空壳 stats（isStatsUnloaded）→ readSnapshot null → 库内直查回退而非写假 0")
+    void snapshotUnloadedStatsFallsBackToDirectQuery() throws Exception {
+        // 库内直查的真实终身值（回退接管后报告里必须看到它们）。
+        insertPlayerData(PLAYER, "Tester", 500L, 42L, 9999L);
+        insertSession(PLAYER, "2026-01-05", 10, 6, 60L);
+
+        // 快照路径的替身：空壳 stats（非 null 对象 + isStatsUnloaded=true）。
+        // 生产语义：readSnapshot 对空壳 stats 在成就 IfKnown 之前整快照短路
+        //（ReportGenerator readSnapshot：s==null || isStatsUnloaded → return null），
+        // 所以 IfKnown 桩在这条路径上不可达 —— 成就数走 collectSingle 的库内直查
+        //（achievements 表为空 → 0/22）。
+        PlayerDataStore store = mock(PlayerDataStore.class);
+        when(store.getPlayerStats(PLAYER)).thenReturn(new PlayerDataStore.PlayerStats());
+        when(store.isStatsUnloaded(PLAYER)).thenReturn(true);
+        when(store.getConversationCount(PLAYER)).thenReturn(0);
+        AchievementManager am = mock(AchievementManager.class);
+        when(plugin.getPlayerDataStore()).thenReturn(store);
+        when(plugin.getAchievementManager()).thenReturn(am);
+
+        generator.generateSingle(sender, PLAYER, "Tester",
+                new ReportGenerator.ReportPeriod(LocalDate.of(2026, 1, 5),
+                        LocalDate.of(2026, 1, 7)), true);
+
+        File[] files = reportsDir().listFiles((d, n) -> n.endsWith(".txt"));
+        assertNotNull(files);
+        assertEquals(1, files.length, "快照退化不得让整份报告失败");
+        String text = Files.readString(files[0].toPath(), StandardCharsets.UTF_8);
+
+        assertTrue(text.contains("累计答对 500 个单词"),
+                "库内直查的终身值 500 必须出现在累计节 —— 若空壳假 0 进了 Math.max，"
+                        + "这里会被拉成 0。正文：\n" + text);
+        assertTrue(text.contains("共完成 42 次学习会话"),
+                "会话数同理：42 来自库内直查，不是空壳的 0。正文：\n" + text);
+        assertTrue(text.contains("已解锁成就 0/22 个"),
+                "空壳 stats → 整快照退化 → 成就也走库内直查（空表=0）。"
+                        + "若看到快照值说明 IfKnown 短路被绕过了。正文：\n" + text);
+    }
+
+    /**
+     * PAPI 三态化：成就 IfKnown 为 null（读失败）时 {@code readSnapshot} 返回 null，
+     * 成就数由 {@code countAchievementsOrFail} 的库内直查接管 —— 家长报告不写假 0。
+     */
+    @Test
+    @DisplayName("成就 IfKnown null → readSnapshot null → 成就数走库内直查（不写假 0）")
+    void snapshotUnknownAchievementsFallBackToDirectQuery() throws Exception {
+        // 库内成就：1 条真实记录（回退接管后报告必须看到 1，而不是快照的假 0）。
+        insertPlayerData(PLAYER, "Tester", 1L, 1L, 1L);
+        exec("INSERT INTO " + PREFIX + "achievements (uuid, achievement_id, unlocked_at)"
+                + " VALUES ('" + PLAYER + "', 'first_word', 1700000000000)");
+
+        PlayerDataStore store = mock(PlayerDataStore.class);
+        PlayerDataStore.PlayerStats realStats = new PlayerDataStore.PlayerStats();
+        realStats.addCorrect(500);
+        realStats.setSessions(42);
+        realStats.setScore(9999L);
+        when(store.getPlayerStats(PLAYER)).thenReturn(realStats);
+        when(store.isStatsUnloaded(PLAYER)).thenReturn(false);
+        when(store.getConversationCount(PLAYER)).thenReturn(0);
+        AchievementManager am = mock(AchievementManager.class);
+        when(am.getUnlockedCountIfKnown(PLAYER)).thenReturn(null);
+        when(plugin.getPlayerDataStore()).thenReturn(store);
+        when(plugin.getAchievementManager()).thenReturn(am);
+
+        generator.generateSingle(sender, PLAYER, "Tester",
+                new ReportGenerator.ReportPeriod(LocalDate.of(2026, 1, 5),
+                        LocalDate.of(2026, 1, 7)), true);
+
+        File[] files = reportsDir().listFiles((d, n) -> n.endsWith(".txt"));
+        assertNotNull(files);
+        assertEquals(1, files.length, "快照退化不得让整份报告失败");
+        String text = Files.readString(files[0].toPath(), StandardCharsets.UTF_8);
+
+        assertTrue(text.contains("已解锁成就 1/22 个"),
+                "成就数必须是库内直查的 1（achievements 表真实行数）—— "
+                        + "若快照的「未知」被折成 0 并进 Math.max，这里会显示 0。正文：\n" + text);
     }
 
     // ============================================================

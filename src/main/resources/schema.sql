@@ -12,6 +12,12 @@ CREATE TABLE IF NOT EXISTS {prefix}player_data (
     total_words_learned INT DEFAULT 0,
     total_sessions INT DEFAULT 0,
     total_score BIGINT DEFAULT 0,
+    -- 金币流水的「分」存储列（D6 修复）：发币点把 Vault 实付的同一分值写进
+    -- *_cents 列（1 元 = 100 分），读写全部走新列；显示层 CoinsFormat.displayCents 换元。
+    total_coins_earned_cents BIGINT DEFAULT 0,
+    total_coins_spent_cents BIGINT DEFAULT 0,
+    -- 旧「元」列：自一次性迁移（prefix_meta.coin_ledger_cents_v1 = done）完成起冻结，
+    -- 全仓无写入者，存量值仅供迁移回填作源。保留列定义不删（数据永不删原则）。
     total_coins_earned BIGINT DEFAULT 0,
     total_coins_spent BIGINT DEFAULT 0,
     conversation_count INT DEFAULT 0,
@@ -179,8 +185,9 @@ CREATE TABLE IF NOT EXISTS {prefix}duel_stats (
     loser_uuid VARCHAR(36) NOT NULL,
     winner_score INT NOT NULL,            -- 正常路径恒为 DuelRoom.WIN_SCORE（5）
     loser_score INT NOT NULL,
-    duel_date VARCHAR(10) NOT NULL,       -- yyyy-MM-dd（LocalDate.now() 写入）
-    created_at BIGINT NOT NULL            -- epoch 毫秒（排序/保留期阈值键）
+    duel_date VARCHAR(10) NOT NULL,       -- yyyy-MM-dd（结算时刻快照写入，重试不重采样）
+    created_at BIGINT NOT NULL,           -- epoch 毫秒（排序/保留期阈值键，结算时刻快照）
+    duel_uid VARCHAR(36)                  -- 写侧幂等键：结算时生成的 UUID，UNIQUE 索引兜重试不重复行；存量行 NULL
 );
 
 -- 战纪/胜率/连胜按"人 + 日期窗"查；玩家在两列中任一侧出现，故双侧各一复合索引。
@@ -190,6 +197,11 @@ CREATE INDEX IF NOT EXISTS {prefix}idx_duel_winner_date ON {prefix}duel_stats(wi
 CREATE INDEX IF NOT EXISTS {prefix}idx_duel_loser_date ON {prefix}duel_stats(loser_uuid, duel_date);
 -- 连胜扫描（ORDER BY created_at DESC, id DESC）与保留期清理（WHERE created_at < ?）
 CREATE INDEX IF NOT EXISTS {prefix}idx_duel_created ON {prefix}duel_stats(created_at);
+-- 写侧幂等化：duel_uid 的 UNIQUE 索引 —— 同键重复写被物理吞掉（SQLite/MySQL 均允许多个 NULL）。
+-- MySQL 不支持 CREATE INDEX IF NOT EXISTS，运行时经 DatabaseManager.createUniqueIndexIfMissing
+-- 兼容建立，本行为文档镜像。duel_uid 为写侧重试幂等键；duel_date/created_at 由结算时刻
+-- 快照传入，重试不重采样。
+CREATE UNIQUE INDEX IF NOT EXISTS {prefix}uq_duel_duel_uid ON {prefix}duel_stats(duel_uid);
 
 -- AI chat history
 CREATE TABLE IF NOT EXISTS {prefix}ai_chat_history (
@@ -356,13 +368,26 @@ CREATE INDEX IF NOT EXISTS {prefix}idx_class_members_uuid ON {prefix}class_membe
 CREATE INDEX IF NOT EXISTS {prefix}idx_player_data_name ON {prefix}player_data(player_name);
 
 -- 性能：player_data 排行榜列索引 —— 广场/排行榜按 total_score、
--- total_coins_earned、total_words_learned、longest_streak 做 ORDER BY ... DESC LIMIT n，
+-- total_coins_earned_cents、total_words_learned、longest_streak 做 ORDER BY ... DESC LIMIT n，
 -- 无索引即全表扫 + 排序。升序定义即可（SQLite / MySQL 8 均反向扫描满足 DESC）。
--- 运行时由 DatabaseManager.createIndexIfMissing 兼容建立，此处为文档镜像。
+-- idx_player_data_coins 自 D6 分存储改造起改指 cents 列（getTopCoins 的 SELECT/ORDER BY
+-- 已换列；旧元列冻结后留在元列上的索引是死索引）。运行时由
+-- DatabaseManager.createIndexIfMissing 兼容建立，此处为文档镜像。注意：1.0.7-r3 升级库上
+-- 该索引已按旧名建在冻结元列上，createIndexIfMissing 按名判重会跳过 —— 由
+-- rebuildPlayerCoinsIndexIfStale 检测「同名索引仍指元列」后删旧建新（见该方法 javadoc）。
 CREATE INDEX IF NOT EXISTS {prefix}idx_player_data_score ON {prefix}player_data(total_score);
-CREATE INDEX IF NOT EXISTS {prefix}idx_player_data_coins ON {prefix}player_data(total_coins_earned);
+CREATE INDEX IF NOT EXISTS {prefix}idx_player_data_coins ON {prefix}player_data(total_coins_earned_cents);
 CREATE INDEX IF NOT EXISTS {prefix}idx_player_data_words ON {prefix}player_data(total_words_learned);
 CREATE INDEX IF NOT EXISTS {prefix}idx_player_data_streak ON {prefix}player_data(longest_streak);
+
+-- 金币分迁移的元数据表（D6 修复）：DatabaseManager.ensureCoinCentsMigration 用
+-- coin_ledger_cents_v1 = done 标记「元 → 分」一次性换算是否已完成。标记行不可手工删除
+-- （删则下次启动全表重放，把迁移后的增量抹回冻结元值 ×100）。
+CREATE TABLE IF NOT EXISTS {prefix}prefix_meta (
+    k VARCHAR(64) PRIMARY KEY,
+    v VARCHAR(255),
+    updated_at BIGINT
+);
 
 -- R-48：广场/名次的过滤+排序列复合索引。三条查询（countActiveSquareEntries /
 -- getActiveSquareEntries 阶段 1 / getAuthoritativeRank）形状相同：

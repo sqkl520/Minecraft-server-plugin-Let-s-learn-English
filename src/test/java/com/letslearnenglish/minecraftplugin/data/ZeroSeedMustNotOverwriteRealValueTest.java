@@ -210,4 +210,47 @@ class ZeroSeedMustNotOverwriteRealValueTest {
             catch (Exception ignored) { }
         }
     }
+
+    /**
+     * PAPI 三态化（本批缺陷修复）：混合失败（word_progress 段 SELECT 失败 +
+     * player_data 段成功）时 {@code isStatsUnloaded} 仍必须为 true。
+     *
+     * <p><b>这条把玩家级过度隐藏的现状钉成行为</b>：loadPlayerData 的两段读各有
+     * 独立的 {@code statsUnloaded.add}（EH-02），任一段失败都会置位 —— 于是
+     * word 段败 + stats 段成时，<b>真实的</b> stats 数字也会被展示层
+     * （PAPI 七键 / ProfileGUI / LearnCommand / ReportGenerator）一并遮成
+     * 「未知」（空串 / load-failed / 库内直查回退）。这是<b>有意取舍</b>
+     * （宁过度隐藏不发布混合态假值），未来若做字段级粒度重构（把两段拆成
+     * 两个标记），本用例翻红就是提醒：展示层的「未知」口径要跟着重谈。
+     *
+     * <p>构造手法沿用 {@link #wrongBookClearedSameProtection} 的真实失败注入：
+     * 改名 word_progress 表（只坏 word 段，player_data 段照常读到真实值）。
+     */
+    @Test
+    @DisplayName("混合失败：word 段 SELECT 失败 + player_data 段成功 → isStatsUnloaded 仍 true")
+    void mixedSegmentFailureMarksStatsUnloaded() throws Exception {
+        UUID id = UUID.fromString("00000000-0000-0000-0000-0000000ab004");
+        String s = id.toString();
+        // player_data 段的真实值：段成功、且可验证读到了（否则「两段都败」会假绿）。
+        exec("INSERT OR REPLACE INTO lle_player_data (uuid, player_name, total_sessions,"
+                + " total_score, conversation_count, wrong_book_cleared)"
+                + " VALUES ('" + s + "', 'mixed', 3, 250, 0, 0)");
+
+        PlayerDataStore store = new PlayerDataStore(plugin, db);
+        exec("ALTER TABLE lle_word_progress RENAME TO lle_word_progress_hidden");
+        try {
+            store.loadPlayerData(id);
+            assertTrue(store.isStatsUnloaded(id),
+                    "word 段失败必须置位 statsUnloaded —— 任一段读失败，四字段全 0 的"
+                            + "空壳混合态就不可当真值发布（有意取舍的玩家级过度隐藏，"
+                            + "字段级重构翻红时展示层口径要跟着重谈）");
+            // 佐证 stats 段确实成功了（排除「两段都败」的假绿形状）：
+            // 空壳 stats 的 score 是 0，而这里必须读到真实的 250。
+            assertEquals(250L, store.getPlayerStats(id).getTotalScore(),
+                    "stats 段应读到真实值 250 —— 若是 0，说明两段都失败了，本用例失去意义");
+        } finally {
+            try { exec("ALTER TABLE lle_word_progress_hidden RENAME TO lle_word_progress"); }
+            catch (Exception ignored) { }
+        }
+    }
 }

@@ -35,7 +35,7 @@ import com.letslearnenglish.minecraftplugin.config.ConfigManager;
 
 /**
  * R11：{@link DatabaseManager#insertChatHistory} 与
- * {@link DatabaseManager#recordCoinsEarned} / {@link DatabaseManager#recordCoinsSpent}
+ * {@link DatabaseManager#recordCoinsEarnedCents} / {@link DatabaseManager#recordCoinsSpentCents}
  * 的<b>失败可见性</b>（数据层这一半）。
  *
  * <h2>为什么需要这个类</h2>
@@ -45,8 +45,9 @@ import com.letslearnenglish.minecraftplugin.config.ConfigManager;
  *   <li>{@code insertChatHistory} —— 聊天记录（{@code /lea chatlog} / 历史 GUI / 会话数统计的
  *       数据源）静默缺行；三个调用点的 {@code catch (Exception)} <b>永远看不到纯 SQL 失败</b>，
  *       而它们失败时只走 {@code debugLog}（默认 {@code debug=false} → 零日志）。</li>
- *   <li>{@code recordCoinsEarned}/{@code recordCoinsSpent} —— {@code total_coins_earned} /
- *       {@code total_coins_spent} 的写穿真源，写失败 = 金币流水漏记（统计、成就读数偏少）。</li>
+ *   <li>{@code recordCoinsEarnedCents}/{@code recordCoinsSpentCents} ——
+ *       {@code total_coins_earned_cents} / {@code total_coins_spent_cents} 的写穿真源
+ *       （D6 修复：单位为分），写失败 = 金币流水漏记（统计、成就读数偏少）。</li>
  * </ul>
  *
  * <p>消费侧的语义由 {@code RewardEngineCoinLedgerFailureTest} 与
@@ -171,7 +172,7 @@ class ChatHistoryAndCoinWriteVisibilityTest {
     }
 
     // ==================================================================
-    // 目标 2：recordCoinsEarned / recordCoinsSpent / adjustCoins 早退
+    // 目标 2：recordCoinsEarnedCents / recordCoinsSpentCents / adjustCoins 早退
     // ==================================================================
 
     @Nested
@@ -181,32 +182,32 @@ class ChatHistoryAndCoinWriteVisibilityTest {
         private static final UUID PLAYER = UUID.fromString("00000000-0000-0000-0000-0000000c01e5");
 
         @Test
-        @DisplayName("recordCoinsEarned 成功 → true、流水真的累加、无 WARNING")
+        @DisplayName("recordCoinsEarnedCents 成功 → true、流水真的累加、无 WARNING")
         void earnedReturnsTrueOnSuccess() {
-            assertTrue(db.recordCoinsEarned(PLAYER, 12.5),
-                    "成功记账必须返回 true 喵 —— 恒 false 会让每次正常发币都刷「写失败」。");
-            assertEquals(13L, db.getCoinsEarned(PLAYER),
-                    "返回 true 但流水没累加 —— 成败信号与事实脱节（12.5 四舍五入到 13）");
+            assertTrue(db.recordCoinsEarnedCents(PLAYER, 1250L),
+                    "成功记账必须返回 true 喵 —— 恒 false 会让每次正常发币都刷「写失败」。（12.5 元 = 1250 分）");
+            assertEquals(1250L, db.getCoinsEarnedCents(PLAYER),
+                    "返回 true 但流水没累加 —— 成败信号与事实脱节（12.5 元 = 1250 分）");
             assertFalse(handler.hasWarning(), "成功路径不应有 WARNING 喵：" + handler.describe());
         }
 
         @Test
-        @DisplayName("recordCoinsSpent 成功 → true、支出真的累加")
+        @DisplayName("recordCoinsSpentCents 成功 → true、支出真的累加")
         void spentReturnsTrueOnSuccess() {
-            assertTrue(db.recordCoinsSpent(PLAYER, 5.0),
-                    "成功记账必须返回 true 喵");
-            assertEquals(5L, db.getTotalCoinsSpent(),
+            assertTrue(db.recordCoinsSpentCents(PLAYER, 500L),
+                    "成功记账必须返回 true 喵（5.0 元 = 500 分）");
+            assertEquals(500L, db.getTotalCoinsSpentCents(),
                     "返回 true 但支出没累加");
             assertFalse(handler.hasWarning(), "成功路径不应有 WARNING 喵：" + handler.describe());
         }
 
         @Test
-        @DisplayName("recordCoinsEarned 写被拒 → false + WARNING 带玩家 UUID")
+        @DisplayName("recordCoinsEarnedCents 写被拒 → false + WARNING 带玩家 UUID")
         void earnedReturnsFalseWhenWriteRejected() throws Exception {
             execOnDb("PRAGMA query_only=ON");
             boolean result;
             try {
-                result = db.recordCoinsEarned(PLAYER, 10.0);
+                result = db.recordCoinsEarnedCents(PLAYER, 1000L);
             } finally {
                 execOnDb("PRAGMA query_only=OFF");
             }
@@ -219,12 +220,12 @@ class ChatHistoryAndCoinWriteVisibilityTest {
         }
 
         @Test
-        @DisplayName("recordCoinsSpent 写被拒 → false")
+        @DisplayName("recordCoinsSpentCents 写被拒 → false")
         void spentReturnsFalseWhenWriteRejected() throws Exception {
             execOnDb("PRAGMA query_only=ON");
             boolean result;
             try {
-                result = db.recordCoinsSpent(PLAYER, 5.0);
+                result = db.recordCoinsSpentCents(PLAYER, 500L);
             } finally {
                 execOnDb("PRAGMA query_only=OFF");
             }
@@ -233,23 +234,23 @@ class ChatHistoryAndCoinWriteVisibilityTest {
         }
 
         /**
-         * <b>最容易被改错的一条</b>：{@code amount <= 0} 是「调用方给了一个不需要写的东西」，
+         * <b>最容易被改错的一条</b>：{@code cents <= 0} 是「调用方给了一个不需要写的东西」，
          * 不是「写库失败」。报成 {@code false} 会让调用方去重试一个永远不会成功、也不该成功的操作。
          *
          * <p>在 {@code query_only=ON} 下断言，可以顺带证明它<b>根本没发出写语句</b>：
          * 若实现改成「先试写再看结果」，这个 true 就会变红。
          */
         @Test
-        @DisplayName("amount <= 0 早退 → true（参数非法不是写失败），且期间没有任何写库尝试")
+        @DisplayName("cents <= 0 早退 → true（参数非法不是写失败），且期间没有任何写库尝试")
         void nonPositiveAmountIsNotAWriteFailure() throws Exception {
             execOnDb("PRAGMA query_only=ON");
             try {
-                assertTrue(db.recordCoinsEarned(PLAYER, 0.0),
-                        "amount=0 被报成 false —— 调用方会去重试一个永远不该成功的写入喵");
-                assertTrue(db.recordCoinsEarned(PLAYER, -3.0),
-                        "amount<0 被报成 false —— 同上喵");
-                assertTrue(db.recordCoinsSpent(PLAYER, 0.0),
-                        "spent 方向的 amount=0 同样是「无需写入」而非失败喵");
+                assertTrue(db.recordCoinsEarnedCents(PLAYER, 0L),
+                        "cents=0 被报成 false —— 调用方会去重试一个永远不该成功的写入喵");
+                assertTrue(db.recordCoinsEarnedCents(PLAYER, -300L),
+                        "cents<0 被报成 false —— 同上喵");
+                assertTrue(db.recordCoinsSpentCents(PLAYER, 0L),
+                        "spent 方向的 cents=0 同样是「无需写入」而非失败喵");
             } finally {
                 execOnDb("PRAGMA query_only=OFF");
             }

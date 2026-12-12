@@ -761,8 +761,8 @@ public class StatisticsHttpServer {
      * @param totalWords      被玩家答过的不同单词数（{@code COUNT(DISTINCT word)}）
      * @param todayActivePlayers 今日有学习记录的玩家数
      * @param totalSessions   累计学习日次（player_sessions 行数，非局数口径）
-     * @param totalCoinsEarned 累计获得金币
-     * @param totalCoinsSpent  累计消费金币
+     * @param totalCoinsEarnedCents 累计获得金币（<b>分</b>，1 元 = 100 分；JSON 层换元）
+     * @param totalCoinsSpentCents  累计消费金币（<b>分</b>；JSON 层换元）
      * @param last7Days       最近 7 天曲线（含今天，缺数据的日子补 0）
      * @param degraded        {@code true} = 至少一个子项读失败，数字不可信
      * @param failedFields    读失败的子项名（日志与降级 JSON 用；成功时为空列表）
@@ -770,8 +770,8 @@ public class StatisticsHttpServer {
     private record StatsSnapshot(int totalWords,
                                  int todayActivePlayers,
                                  int totalSessions,
-                                 long totalCoinsEarned,
-                                 long totalCoinsSpent,
+                                 long totalCoinsEarnedCents,
+                                 long totalCoinsSpentCents,
                                  List<DatabaseManager.DailyStats> last7Days,
                                  boolean degraded,
                                  List<String> failedFields) {
@@ -818,13 +818,15 @@ public class StatisticsHttpServer {
         if (isFailed(sessions)) {
             failed.add("totalLearningSessions");
         }
-        DatabaseManager.StatsCountRead coinsEarned = databaseManager.getTotalCoinsEarnedWithStatus();
+        // D6 修复：读侧改调 cents 版（返回分）。failed.add 的键名保留
+        // totalCoinsEarned/Spent（对外 JSON 字段名不变，见 buildStatsJson）。
+        DatabaseManager.StatsCountRead coinsEarned = databaseManager.getTotalCoinsEarnedCentsWithStatus();
         if (isFailed(coinsEarned)) {
             failed.add("totalCoinsEarned");
         }
         // totalCoinsSpent 不在缺陷单的 5 个方法里，但它同在快照里 —— 留着两态就仍能
         // 造出「半假快照」。失败判定必须覆盖快照的每一个字段。
-        DatabaseManager.StatsCountRead coinsSpent = databaseManager.getTotalCoinsSpentWithStatus();
+        DatabaseManager.StatsCountRead coinsSpent = databaseManager.getTotalCoinsSpentCentsWithStatus();
         if (isFailed(coinsSpent)) {
             failed.add("totalCoinsSpent");
         }
@@ -879,8 +881,11 @@ public class StatisticsHttpServer {
         root.addProperty("totalWords", snapshot.totalWords());
         root.addProperty("todayActivePlayers", snapshot.todayActivePlayers());
         root.addProperty("totalLearningSessions", snapshot.totalSessions());
-        root.addProperty("totalCoinsEarned", snapshot.totalCoinsEarned());
-        root.addProperty("totalCoinsSpent", snapshot.totalCoinsSpent());
+        // D6 修复：快照携带分（long），JSON 字段名保持 totalCoinsEarned/Spent 不变，
+        // 值换算成元（double）—— /api/stats 的对外契约（字段名 + 元单位）不变。
+        // 注意 long→double 在 2^53 以上会丢精度，但 1e16 分 = 1e14 元远超现实部署量级。
+        root.addProperty("totalCoinsEarned", snapshot.totalCoinsEarnedCents() / 100.0);
+        root.addProperty("totalCoinsSpent", snapshot.totalCoinsSpentCents() / 100.0);
 
         JsonArray daysArray = new JsonArray();
         for (DatabaseManager.DailyStats day : snapshot.last7Days()) {

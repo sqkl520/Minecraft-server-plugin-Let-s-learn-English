@@ -27,8 +27,11 @@ import java.util.logging.Logger;
  *   <li>{@link #resolveUuidByName} / {@link #findNamesByPrefix}：读失败记 WARNING
  *       并返回 {@code null} / 空列表（AdminCommandHandler 的既有契约，
  *       "找不到"仍以 null 表达，不改成 Optional）。</li>
- *   <li>{@link #findLongestStreak}：<strong>静默吞掉</strong> SQLException，只留
- *       原注释——PAPI 占位符每秒可能被调用多次，不能刷 WARNING 日志。</li>
+ *   <li>{@link #findLongestStreakIfKnown}：读失败记 WARNING 并返回 {@code null}
+ *       （三态「未知」——调用方 LLEPapiExpansion 据此发空串并靠 15s 负缓存限频，
+ *       不再把「读不到」伪装成「确实为 0」。本条即原 {@code findLongestStreak}
+ *       静默 0 语义的墓碑：那个静默 0 正是 PAPI 连击峰值假数的产地，已删除，
+ *       唯一调用点同批切换到三态版）。</li>
  * </ul>
  *
  * <p>线程模型：方法同步阻塞在调用线程；调用方各自决定线程（AdminCommandHandler
@@ -181,15 +184,26 @@ public class PlayerDirectoryRepository {
     }
 
     /**
-     * 读 player_data.longest_streak（答题会话连击峰值，只增不减）。
+     * 读 player_data.longest_streak（答题会话连击峰值，只增不减）——三态版。
      *
-     * <p>异常语义严格保留原实现：<strong>静默返回 0</strong>，不记日志——
-     * PAPI 占位符每秒可能被调用多次，WARNING 会刷屏。
+     * <p><b>为什么必须是三态</b>：本方法取代已删除的两态版
+     * {@code findLongestStreak}（静默 SQLException 返回 0）。原版把「读失败」与
+     * 「确实为 0」折叠成同一个值，PAPI 的 {@code %lle_longest_streak%} 据此在
+     * 计分板上发布「看起来可信的假 0」。现在：有行 → {@code rs.getInt}；
+     * 无行 → {@code 0}（<b>已确认</b>没有记录，是结论不是猜测）；
+     * {@code SQLException} → 记 WARNING（消息含限频依据）后返回 {@code null}，
+     * 调用方发「未知」信号（空串）并落 15s 负缓存 —— 每桶至多 15 秒重读一次，
+     * 不会因 PAPI 每秒被调多次而刷屏。
+     *
+     * <p>SQL / 锁纪律与被删除的两态版逐字一致：同一条
+     * {@code player_data.longest_streak} 单列 SELECT，
+     * {@code synchronized (db.getConnectionLock())} 内取连接，连接引用不跨出锁，
+     * 表前缀现读（见类 javadoc 生命周期段）。
      *
      * @param playerId 玩家 UUID
-     * @return 库内连击峰值；无行或读失败返回 0
+     * @return 已确认的库内连击峰值（无行 = 0）；读失败返回 {@code null}（未知）
      */
-    public int findLongestStreak(UUID playerId) {
+    public Integer findLongestStreakIfKnown(UUID playerId) {
         String column = "longest_streak";
         String sql = "SELECT " + column + " FROM " + prefix() + "player_data WHERE uuid = ?";
         synchronized (db.getConnectionLock()) {
@@ -201,7 +215,13 @@ public class PlayerDirectoryRepository {
                     }
                 }
             } catch (SQLException e) {
-                // Silently return 0 on error
+                logger.log(Level.WARNING,
+                        "Failed to read longest_streak for " + playerId
+                                + " — PAPI side treats this as unknown (empty string);"
+                                + " the 15s negative cache keeps this read at most once per"
+                                + " bucket per 15 seconds",
+                        e);
+                return null;
             }
         }
         return 0;

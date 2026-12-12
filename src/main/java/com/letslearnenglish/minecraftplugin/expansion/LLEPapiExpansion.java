@@ -6,10 +6,10 @@ import com.letslearnenglish.minecraftplugin.core.achievement.Achievement;
 import com.letslearnenglish.minecraftplugin.core.season.SeasonManager;
 import com.letslearnenglish.minecraftplugin.core.word.ReviewScheduler;
 import com.letslearnenglish.minecraftplugin.core.word.WordManagerImpl;
-import com.letslearnenglish.minecraftplugin.data.CheckInData;
 import com.letslearnenglish.minecraftplugin.data.DatabaseManager;
 import com.letslearnenglish.minecraftplugin.data.PlayerDataStore;
 import com.letslearnenglish.minecraftplugin.data.repository.PlayerDirectoryRepository;
+import com.letslearnenglish.minecraftplugin.util.CoinsFormat;
 import me.clip.placeholderapi.expansion.PlaceholderExpansion;
 import me.clip.placeholderapi.expansion.Relational;
 import org.bukkit.OfflinePlayer;
@@ -126,6 +126,14 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>剩下的 1、2 两条是<b>刻意保留</b>的：它们各自只是单条主键/单列 SELECT，且都是
  * 「这个值本身就必须从库里拿」的数据，异步化需要引入三态占位 UI（"加载中"），
  * 那是产品决策而不是性能修补。真实风险描述见 {@link #resolveRequest} 的注释。
+ *
+ * <p><b>PAPI 三态化（本批缺陷修复）对第 2 条的修订</b>：同步单查询保留，但读失败
+ * 不再伪装成 0 —— {@code streak} / {@code longest_streak} / {@code achievements} /
+ * {@code achievements_raw} / {@code achievement_<id>} / PlayerStats 七键在「读失败
+ * / 空壳」时发<b>空串</b>（各 UNKNOWN 常量），并靠 15s 负缓存
+ * （{@link #NEGATIVE_CACHE_TTL_MILLIS}，只作用于同步 DB 读键的空串结果）把故障期的
+ * 数据源重读与日志压到每 (玩家, 键, 视角, 语言) 至多 15 秒一次。已确认的 0
+ * （签到表无行 / 空集合 / 零答题）照常渲染数字。
  */
 public class LLEPapiExpansion extends PlaceholderExpansion implements Relational {
 
@@ -309,6 +317,65 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
      * 各自改名/改值时不希望互相牵连。
      */
     private static final String DUEL_WINS_UNKNOWN = "";
+
+    /**
+     * PAPI 三态化（本批缺陷修复）：{@code %lle_streak%}（签到连击）的「还不知道」
+     * 返回值 —— 空串。不复用 {@link #DUEL_WINS_UNKNOWN}：两者数据源不同（签到表 vs
+     * duel_stats 聚合），失败语义与日志路径各自独立，改名/改值不希望互相牵连
+     * （与 duel_wins 常量不开公共池的同一条纪律）。已确认的 0（签到表无行）照常
+     * 渲染 {@code "0"}；读失败（loadCheckInData.readFailed）才发空串。
+     */
+    private static final String STREAK_UNKNOWN = "";
+
+    /**
+     * PAPI 三态化：{@code %lle_longest_streak%} 的「还不知道」返回值 —— 空串。
+     * 不复用 {@link #STREAK_UNKNOWN}：数据源不同（player_data 单列直查 vs 签到表），
+     * 失败时各自的日志文案与负缓存判据不同。已确认的 0（无行）照常渲染 {@code "0"}；
+     * findLongestStreakIfKnown 返回 {@code null}（SQLException）才发空串。
+     */
+    private static final String LONGEST_STREAK_UNKNOWN = "";
+
+    /**
+     * PAPI 三态化：{@code %lle_achievements%} 与 {@code %lle_achievements_raw%} 的
+     * 「还不知道」返回值 —— 空串。两键同源同值（同一份 unlockedCache 读，见
+     * PapiRawPlaceholderTest A3 的分子一致契约），所以共用一个常量并在两处分支
+     * 同批发出；成就读失败时两键必须同时空串，绝不出现「计数空、raw 是 0」的矛盾。
+     * 不复用 {@link #STREAK_UNKNOWN}：数据源是 AchievementManager 的三态 IfKnown，
+     * 失败语义（缓存未加载可重试）与签到表读失败不同。已确认的 0（缓存已加载、
+     * 空集合）照常渲染 {@code "0/22"} 与 {@code "0"}。
+     */
+    private static final String ACHIEVEMENTS_UNKNOWN = "";
+
+    /**
+     * PAPI 三态化：动态成就位 {@code %lle_achievement_<id>%} 的「还不知道」返回值
+     * —— 空串（不是假 ✗）。原实现把 hasAchievement 的「读失败」折成 {@code false}，
+     * 计分板上渲染成 ✗ —— 一条编造的「未解锁」结论。不复用
+     * {@link #ACHIEVEMENTS_UNKNOWN}：这是单成就位而不是计数，语义独立（将来若
+     * 要给动态位换专用符号，只动本常量）。
+     */
+    private static final String ACHIEVEMENT_SLOT_UNKNOWN = "";
+
+    /**
+     * PAPI 三态化：PlayerStats 七键（score / words / accuracy / accuracy_raw /
+     * sessions / correct / incorrect）的「还不知道」返回值 —— 空串。触发条件是
+     * {@code getPlayerStats == null || store.isStatsUnloaded(playerId)}（读失败后补的
+     * 空壳四字段全 0 不可当真值发布，见 DataExporter.java:104-106 既有范式）。
+     * 不复用既有 UNKNOWN 常量：该族有独立的三档缓存语义（未知不缓存、重解析零 IO，
+     * 与同步 DB 读键的 15s 负缓存不同档）。已确认的 0 照常渲染数字；accuracy 的
+     * 零答题 "0.0%" / "0.0" 语义与 Locale.ROOT 锚点（A2）保持逐字节不动。
+     */
+    private static final String STAT_UNKNOWN = "";
+
+    /**
+     * PAPI 三态化：同步 DB 读键（streak / longest_streak / achievements /
+     * achievements_raw / achievement_ 前缀）失败结果的外层负缓存 TTL（毫秒）。
+     * 值取 {@link #RANK_RETRY_TTL_MILLIS} 的 15s 口径，但<b>独立常量、不直接复用</b>：
+     * rank 的 15s 是「异步补读的失败退避」，本档是「同步读失败结果进外层缓存的
+     * 负缓存窗口」—— 两者机制不同（前者退避的是补读任务，后者缓存的失败字符串
+     * 本身），将来任一侧调整都不应牵动另一侧。窗口内同桶重复解析直接命中空串
+     * 条目，不再重发数据源读 —— 这是「故障期日志量有界」的限频依据。
+     */
+    private static final long NEGATIVE_CACHE_TTL_MILLIS = 15_000L;
 
     /**
      * R-16：{@link #coinsCache} 的条目上限。与 {@link #CACHE_MAX_ENTRIES} 同理超限淘汰，
@@ -610,7 +677,10 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
             // loadProfileSettingsForDisplay，它在隐私缓存 miss 时是<b>同步</b> SELECT，
             // 正是本类要避免的形状）。
             if (shouldCacheOuter(params, resolved)) {
-                cache.put(cacheKey, new CachedValue(resolved, now + CACHE_TTL_MILLIS));
+                long ttl = outerCacheTtlMillis(params, resolved);
+                if (ttl > 0) {
+                    cache.put(cacheKey, new CachedValue(resolved, now + ttl));
+                }
             }
         }
         return resolved;
@@ -659,16 +729,80 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
      * @return {@code true} = 可以写入外层 30s 缓存
      */
     private static boolean shouldCacheOuter(@NotNull String params, @NotNull String resolved) {
+        return outerCacheTtlMillis(params, resolved) > 0;
+    }
+
+    /**
+     * PAPI 三态化：本次解析结果进外层缓存应使用的 TTL（毫秒）。
+     *
+     * <p>从原 {@code shouldCacheOuter(boolean)} 改造而来（保留旧谓词作薄委托，
+     * B/D 系既有锚点不动）。返回三档：
+     * <ol>
+     *   <li><b>{@code 0}</b> = 不缓存：{@code coins_earned}（R-16 不变，自带
+     *       coinsCache，暂态空串冻 30s 反而有害）；以及所有键在<b>非空</b>结论之外
+     *       的「还不知道」空串，见各分支；</li>
+     *   <li><b>{@link #NEGATIVE_CACHE_TTL_MILLIS}（15s）</b> = <b>负缓存</b>：
+     *       仅同步 DB 读键（见 {@link #isSyncDbReadKey}）的<b>空串</b>结果。
+     *       同步读失败发空串后若不缓存，故障期每次计分板刷新都会重发一次数据源读
+     *       + 一条 WARNING —— 15s 负缓存把「每 (玩家,键,视角,语言) 的失败读」压到
+     *       至多每 15 秒一次（口径取 rank 退避档）。窗口内重复解析命中缓存里的
+     *       空串条目，零数据源 IO；</li>
+     *   <li><b>{@link #CACHE_TTL_MILLIS}（30s）</b> = 确认值档：任何键的<b>非空</b>
+     *       结论（含真实的 "0"），与原语义逐字节一致。</li>
+     * </ol>
+     *
+     * <p>PlayerStats 七键与内存旗标键（review_due 等）的空串仍归 0 档：
+     * {@code isStatsUnloaded} 是纯内存判定，重解析零 IO，负缓存没有收益
+     * （镜像 D4d 分类）；async 异步键（rank / duel_wins）的空串在各自内层缓存里
+     * 已有退避条目，外层不再叠一层（现状语义，D1-D4f 锚点不动）。
+     *
+     * <p>缓存键构成不变（playerId|params|视角|lang，不含隐私位，D4f 边界维持）。
+     *
+     * @param params   占位符参数名（非 null）
+     * @param resolved 本次解析出的字符串（非 null）
+     * @return 0（不缓存）/ 15000（同步键负缓存）/ 30000（确认值）
+     */
+    static long outerCacheTtlMillis(@NotNull String params, @NotNull String resolved) {
         if (params.equals("coins_earned")) {
-            return false;
+            // 一律不入外层缓存（R-16）：它自己的 coinsCache 管值 + TTL + 在途去重。
+            return 0;
         }
         if (params.equals("rank") || params.equals("duel_wins")
                 || params.equals("review_due")) {
-            // 空串 = 还不知道（异步读在途/失败，或数据不在内存），不能冻 30s；
-            // 非空 = 已确认的结论（含真实的 "0"），可缓存。
-            return !resolved.isEmpty();
+            // 空串 = 还不知道（异步读在途/失败，或数据不在内存），不能冻 30s，
+            // 也不叠负缓存（异步键的失败退避已在各自内层缓存里）；
+            // 非空 = 已确认的结论（含真实的 "0"），照常 30s。
+            return resolved.isEmpty() ? 0 : CACHE_TTL_MILLIS;
         }
-        return true;
+        if (resolved.isEmpty()) {
+            // 到这里的空串只有两类：同步 DB 读键的「读失败」（负缓存 15s，
+            // 窗口内不重发数据源读）与 PlayerStats 族的「空壳/未加载」（纯内存
+            // 判定，重解析零 IO，不缓存）。异步键已在上面分流，不会走到这。
+            return isSyncDbReadKey(params) ? NEGATIVE_CACHE_TTL_MILLIS : 0;
+        }
+        // 非空 = 已确认的结论（含真实的 "0"），30s 确认值档（原 return true 语义）。
+        return CACHE_TTL_MILLIS;
+    }
+
+    /**
+     * PAPI 三态化：params 是否是「同步 DB 读」键 —— 失败结果值得落 15s 负缓存的
+     * 那一族。
+     *
+     * <p>成员：{@code streak}（签到表 SELECT）、{@code longest_streak}
+     * （player_data 单列 SELECT）、{@code achievements} / {@code achievements_raw}
+     * （成就表全量 SELECT）、{@code achievement_} 前缀（同一张表的读，动态族）。
+     * 这些键的失败结果是<b>一次真实 JDBC 的产物</b>，负缓存才能把失败读的频率
+     * 压到有界；异步键（rank / duel_wins / coins_earned）与内存键（PlayerStats 七键、
+     * review_due）不在列 —— 它们的失败路径各有自己的限频机制（内层退避条目 /
+     * 零 IO 重解析）。
+     *
+     * <p>season / season_days_left / season_rank 走 SeasonManager 内存快照，
+     * 不属同步 DB 读。
+     */
+    private static boolean isSyncDbReadKey(@NotNull String params) {
+        return params.equals("streak") || params.equals("longest_streak")
+                || params.equals("achievements") || params.equals("achievements_raw")
+                || params.startsWith("achievement_");
     }
 
     /**
@@ -695,7 +829,7 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
         // 无 viewer 上下文的 plain 入口一律非本人），miss 的 fail-closed 仍与「已隐藏」同口径。
         // 榜单全息字、别的插件 /papi parse 对离线玩家走 showInSquare/showResults 的公开判定。
         // 改用 loadProfileSettingsForDisplay：缓存命中零 IO；miss 时同步查一行
-        // player_profiles（与本方法已有的 getPlayerStats / getCoinsEarned 同级成本），
+        // player_profiles（与本方法已有的 getPlayerStats / getCoinsEarnedCents 同级成本），
         // 只有查询失败才落 unresolvedFallback()。同样绝不写本质缓存。
         PlayerDataStore.ProfileSettings ps = store.loadProfileSettingsForDisplay(playerId);
 
@@ -758,7 +892,14 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
             if (achievement == null) {
                 return null; // onRequest 已预检；防御性兜底 —— null 永不缓存
             }
-            boolean unlocked = plugin.getAchievementManager().hasAchievement(playerId, achievement);
+            // PAPI 三态化：读失败（缓存未加载且重试失败）发空串（不是假 ✗）；
+            // false = 已确认未解锁，照常渲染 ✗。失败空串由 outerCacheTtlMillis
+            // 落 15s 负缓存（achievement_ 前缀属同步 DB 读键）。
+            Boolean unlocked = plugin.getAchievementManager()
+                    .hasAchievementIfKnown(playerId, achievement);
+            if (unlocked == null) {
+                return ACHIEVEMENT_SLOT_UNKNOWN;
+            }
             return unlocked ? "✓" : "✗";
         }
 
@@ -795,14 +936,30 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
             }
             case "streak" -> {
                 // P3-03：签到连击（checkin_data.streak_count），与 PlayerStats 无关。
-                return String.valueOf(getCurrentCheckInStreak(playerId));
+                // PAPI 三态化：读失败（readFailed）发空串（STREAK_UNKNOWN）—— 不再把
+                // 「读不到」伪装成「确实连击 0」。签到表无行 = 已确认 0，照常渲染 "0"。
+                // 失败空串由 outerCacheTtlMillis 落 15s 负缓存限频。
+                DatabaseManager.CheckInLoad load = plugin.getDatabaseManager().loadCheckInData(playerId);
+                if (load.readFailed()) {
+                    return STREAK_UNKNOWN;
+                }
+                return load.data() == null ? "0" : String.valueOf(load.data().getStreakCount());
             }
             case "longest_streak" -> {
-                // 答题会话连击峰值（player_data.longest_streak），直查单列，与 PlayerStats 无关。
-                return String.valueOf(getLongestStreak(playerId));
+                // 答题会话连击峰值（player_data.longest_streak），与 PlayerStats 无关。
+                // PAPI 三态化：findLongestStreakIfKnown 失败（SQLException）发空串；
+                // 无行 = 已确认 0 照常渲染 "0"（与旧两态版的假 0 划清界限）。
+                Integer ls = playerDirectory.findLongestStreakIfKnown(playerId);
+                return ls == null ? LONGEST_STREAK_UNKNOWN : String.valueOf(ls);
             }
             case "achievements" -> {
-                int unlocked = plugin.getAchievementManager().getUnlockedCount(playerId);
+                // PAPI 三态化：读失败（缓存未加载且重试失败）两键同发空串。
+                // 已确认的 0（空集合）照常渲染 "0/<total>"。
+                Integer unlocked = plugin.getAchievementManager()
+                        .getUnlockedCountIfKnown(playerId);
+                if (unlocked == null) {
+                    return ACHIEVEMENTS_UNKNOWN;
+                }
                 int total = Achievement.values().length;
                 return unlocked + "/" + total;
             }
@@ -811,7 +968,11 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
                 // 信息、同一次读取，唯一的差别是格式。第三方排行榜插件要的是「能转成数字
                 // 的字符串」，"3/22" 会在 Integer.parseInt 上炸掉。两者必须读同一个来源，
                 // 否则会出现「计数占位符说 3/22、raw 说 4」这种自相矛盾。
-                return String.valueOf(plugin.getAchievementManager().getUnlockedCount(playerId));
+                // PAPI 三态化：读失败与 achievements 同发 ACHIEVEMENTS_UNKNOWN
+                // （同源同值，A3 契约）；已确认 0 照常渲染 "0"（可 Integer.parseInt）。
+                Integer unlocked = plugin.getAchievementManager()
+                        .getUnlockedCountIfKnown(playerId);
+                return unlocked == null ? ACHIEVEMENTS_UNKNOWN : String.valueOf(unlocked);
             }
             case "duel_wins" -> {
                 // R-48（性能）：决斗胜场来自 duel_stats 的两条 COUNT 聚合
@@ -868,12 +1029,15 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
         }
 
         PlayerDataStore.PlayerStats stats = store.getPlayerStats(playerId);
-        if (stats == null) {
-            // R22-D15：这条兜底只服务 PlayerStats 族，故一律 "0" —— 原先那句
-            // `params.equals("rank") ? 未上榜 : "0"` 的分支随着 rank 上移已成为死代码，
-            // 而「coins_earned 也走这里返回 0」这个副作用（与 COINS_UNKNOWN 的空串契约
-            // 自相矛盾，同一份代码里「金币未知」有两种展示）也随之消失。
-            return "0";
+        // PAPI 三态化：null（防御分支）或 isStatsUnloaded（本轮读失败后补的空壳，
+        // 四字段全 0 不可当真值发布）一律发空串 —— 不再渲染假 0。判定顺序照
+        // DataExporter.java:104-106 既有范式：isStatsUnloaded 必须紧跟
+        // getPlayerStats 之后（cache miss 会先触发 loadPlayerData，读失败标记
+        // 在那里落，先读会漏判）；isStatsUnloaded 是纯内存零 IO 判定
+        // （MainThreadIoContractTest 列为非 IO）。空串不进外层缓存（重解析零 IO）。
+        // 渲染体（下方 switch，含零答题 "0.0%"/"0.0" 与 Locale.ROOT）逐字节不动。
+        if (stats == null || store.isStatsUnloaded(playerId)) {
+            return STAT_UNKNOWN;
         }
 
         return switch (params) {
@@ -939,10 +1103,13 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
      * 会短暂显示空串。这是刻意选择的交换——空串是一个「还没有」的诚实表达，
      * 而同步查库换来的是把服务器拖住的风险。金币不是必须实时到秒的数字。
      *
-     * <p><b>正确性</b>：{@code total_coins_earned} 只随发币单调递增（
+     * <p><b>正确性</b>：{@code total_coins_earned_cents} 只随发币单调递增（
      * {@code DatabaseManager.adjustCoins} 只有 {@code col = col + amount} 一条写路径），
      * 因此 60s 陈旧值最多是「偏少」，绝不会显示一个玩家从未拥有过的数字；
      * {@code /lea reset} 把行删掉后最坏显示 60s 旧值，属可接受窗口。
+     * <b>单位</b>（D6 修复）：缓存存的是<b>分</b>（1 元 = 100 分），渲染在
+     * {@link #getCoinsCached} 经 {@code CoinsFormat.displayCents} 一处换元 ——
+     * 整元输出与旧版逐字节一致，亚元为定宽两位小数。
      *
      * @param playerId 目标玩家（非 null，由调用链保证）
      * @return 已确认的库内值字符串；暂不可知时返回空串（永不返回 {@code null}，
@@ -953,7 +1120,8 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
         CoinsEntry entry = coinsCache.get(playerId);
         if (entry != null && now < entry.expiresAt) {
             // 命中窗口内：null = 上一轮读失败（退避未到），仍是「未知」。
-            return entry.value == null ? COINS_UNKNOWN : String.valueOf(entry.value);
+            // D6 修复：value 是分，渲染层 CoinsFormat.displayCents 换元显示。
+            return entry.value == null ? COINS_UNKNOWN : CoinsFormat.displayCents(entry.value);
         }
         // 从未读过 / 已过期：抢占「在途」窗口（短 TTL 的未知条目），抢到的那个线程
         // 负责排一次异步读；并发调用方看到这个未过期的未知条目就只返回空串。
@@ -962,7 +1130,7 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
         if (prev != null) {
             // 别人先一步占了窗口（或填了真值）：不重复排队。
             if (now < prev.expiresAt) {
-                return prev.value == null ? COINS_UNKNOWN : String.valueOf(prev.value);
+                return prev.value == null ? COINS_UNKNOWN : CoinsFormat.displayCents(prev.value);
             }
             // 已过期 → 本次抢到补读权。用 replace(旧值, 新值) 而非裸 put：并发下另一个
             // 线程可能刚好把**真值**写进来，裸 put 会把它盖成「未知」，凭空多一次空串
@@ -983,7 +1151,7 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
      * 是无锁的 {@code ConcurrentHashMap.put}，跨线程安全。
      *
      * <p>失败/异常口径：一律落 {@code value = null} + {@link #COINS_RETRY_TTL_MILLIS}
-     * 退避，<b>不记 WARNING</b>（PAPI 每秒可能被调多次；{@code getCoinsEarned} 内部
+     * 退避，<b>不记 WARNING</b>（PAPI 每秒可能被调多次；{@code getCoinsEarnedCents} 内部
      * 已按行记过日志），也<b>绝不</b>把失败折成 0 写进缓存 —— 那会把「不知道」
      * 固化成「确实是 0」。
      */
@@ -992,13 +1160,15 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
             plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
                 Long value = null;
                 try {
-                    // R22-D2：走三态版而不是 getCoinsEarned —— 后者的 SQLException 分支
+                    // R22-D2：走三态版而不是两态读 —— 后者的 SQLException 分支
                     // return 0L，与「确实赚了 0 枚」逐字节同形，本方法下方 finally 里的
                     // 「失败 → null + 退避」承诺因此永远收不到信号（异常在 DatabaseManager
                     // 内部就被吃掉了）。失败必须显式落成「未知」，否则记分板会显示一个
                     // 看起来可信的假 0，并走 60s 确认值 TTL（而不是 15s 退避）。
-                    DatabaseManager.CoinsEarnedRead read =
-                            plugin.getDatabaseManager().getCoinsEarnedWithStatus(playerId);
+                    // D6 修复：改调 cents 版（读到的 value 是分），缓存存分原值，
+                    // 渲染在 getCoinsCached 的 CoinsFormat.displayCents 一处完成。
+                    DatabaseManager.CoinsCentsRead read =
+                            plugin.getDatabaseManager().getCoinsEarnedCentsWithStatus(playerId);
                     value = read.readFailed() ? null : read.value();
                 } catch (RuntimeException e) {
                     // 连接层运行期异常（重连失败等）：保持未知，等退避后重试。
@@ -1104,7 +1274,7 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
      *
      * <p><b>失败口径</b>（与金币刻意不同，见下方理由）：失败落
      * {@code value = null} + {@link #RANK_RETRY_TTL_MILLIS} 退避，<b>并记一次 WARNING</b>。
-     * 金币那条路径不记日志是因为 {@code DatabaseManager.getCoinsEarnedWithStatus} 内部
+     * 金币那条路径不记日志是因为 {@code DatabaseManager.getCoinsEarnedCentsWithStatus} 内部
      * 已经按行记过；而名次的<b>读失败</b>（三态 {@code readFailed}）本身没有旁路日志，
      * 静默的话服主永远看不到「计分板名次一直是空」的原因。频率是「每玩家每 15s 最多一条」
      * （失败会写退避条目，期间不再排队），不会刷屏。
@@ -1500,23 +1670,13 @@ public class LLEPapiExpansion extends PlaceholderExpansion implements Relational
     }
 
     /**
-     * P3-03：current_streak 语义 = 每日签到连击，唯一真源是
-     * {@code checkin_data.streak_count}（CheckInManager 写入）。
-     * {@code player_data.current_streak} 列已废弃（历史零写入，恒 0），
-     * 本占位符不再读它。数据库异常时返回 0（与旧实现同口径）。
+     * PAPI 三态化墓碑：私有 {@code getCurrentCheckInStreak(int)}（读签到表两态版
+     * {@code getCheckInData}，失败折成 0）与 {@code getLongestStreak(int)}（仓储两态版
+     * {@code findLongestStreak}，静默 SQLException 返回 0）已删除 —— 两个「静默 0」
+     * 正是 {@code %lle_streak%} / {@code %lle_longest_streak%} 假 0 的产地。
+     * 两个 case 已同批切换到三态读（{@code loadCheckInData} /
+     * {@code PlayerDirectoryRepository.findLongestStreakIfKnown}），读失败发空串并靠
+     * 15s 负缓存限频。R22-D1 不变式保持：这些路径不触碰 {@code getPlayerStats}
+     * （B10b verify(never()) 绿）。
      */
-    private int getCurrentCheckInStreak(UUID playerId) {
-        CheckInData data = plugin.getDatabaseManager().getCheckInData(playerId);
-        return data == null ? 0 : data.getStreakCount();
-    }
-
-    /**
-     * longest_streak = 答题会话连击峰值（PlayerDataStore.persistLongestStreak 写入
-     * player_data.longest_streak，只增不减），与签到连击是两个不同语义，保持直查该列。
-     * R6-A：SQL 收口到 {@link PlayerDirectoryRepository#findLongestStreak}（锁内取
-     * 连接）；异常语义原样保留——静默返回 0，不记日志（PAPI 每秒可能被调多次）。
-     */
-    private int getLongestStreak(UUID playerId) {
-        return playerDirectory.findLongestStreak(playerId);
-    }
 }

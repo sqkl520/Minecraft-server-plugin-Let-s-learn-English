@@ -5,6 +5,7 @@ import com.letslearnenglish.minecraftplugin.core.GuiNavigationManager;
 import com.letslearnenglish.minecraftplugin.core.SoundManager;
 import com.letslearnenglish.minecraftplugin.core.progress.RewardEngine;
 import com.letslearnenglish.minecraftplugin.core.word.WordModes;
+import com.letslearnenglish.minecraftplugin.data.ClaimSettlementJournal;
 import com.letslearnenglish.minecraftplugin.data.PlayerDataStore;
 import com.letslearnenglish.minecraftplugin.data.repository.DailyChallengeRepository;
 import com.letslearnenglish.minecraftplugin.gui.DailyChallengeGUI;
@@ -199,6 +200,16 @@ public class MiscGUIListener implements Listener {
             return;
         }
         paidButUnmarked.removeIf(key -> key == null || !key.endsWith("|" + today));
+        // N9（行为挑战同构缺陷）：journal 墓碑与 paidButUnmarked 同生命周期裁剪 ——
+        // 键形态与 claimKey 完全一致（uuid|challengeId|date），判据同款（非今日即裁）。
+        // 跨天的墓碑已无意义：getTodayChallenges 只读当日行，昨日的格子不会再被领取，
+        // 保留只会占着 journal 文件。追加行，不触碰上方被 N10 lint 钉住的语句。
+        // 判空兜底：getter 在插件拆解态（D10 置 null 后）与纯 JVM 夹具（未 stub 该
+        // getter，mock 返回 null）下返回 null —— 裁剪是内存卫生，不该在这个窗口炸出 NPE。
+        var journal = plugin.getBehavioralClaimJournal();
+        if (journal != null) {
+            journal.discardIf(key -> key != null && !key.endsWith("|" + today));
+        }
         paidButUnmarkedDay = today;
     }
 
@@ -564,7 +575,14 @@ public class MiscGUIListener implements Listener {
         // paidButUnmarkedDay 闸门而每个自然日至多真正遍历一次。
         prunePaidButUnmarkedForNewDay(today);
         String claimKey = player.getUniqueId() + "|" + cp.type.id + "|" + today;
-        if (paidButUnmarked.contains(claimKey)) {
+        // N9（行为挑战同构缺陷）：paidButUnmarked 是纯内存护栏，进程重启即丢 —— 「钱已到账、
+        // 台账未落」的格子重启后 claimed 仍为 0、按钮可点，玩家再点一次就是重复发放（与
+        // 单词挑战的 N9 同形状）。journal 墓碑是其跨重启载体：record 在 WRITE_FAILED 分支，
+        // isSettled 在这里做第二道门。isSettled 是纯内存读（ConcurrentHashMap.contains，
+        // 零 IO、不进 ioLock），健康场景恒 miss、行为零变化。
+        // 刻意只加析取、不改既有语句结构 —— N10 lint 钉住了本方法的语句形状。
+        if (paidButUnmarked.contains(claimKey)
+                || (plugin.getBehavioralClaimJournal() != null && plugin.getBehavioralClaimJournal().isSettled(claimKey))) {
             // 不重开 GUI：重开只会把玩家送回一个仍显示"可领取"的按钮，形成点击循环。
             player.sendMessage(plugin.getMessageUtil().getPlayerMessage(player,
                     "daily.claimed"));
@@ -644,6 +662,12 @@ public class MiscGUIListener implements Listener {
                     // 进程内防重复付款（见 paidButUnmarked 的 javadoc）：磁盘 claimed 仍为 0，
                     // 不禁就会二次发放。
                     paidButUnmarked.add(claimKey);
+                    // N9（行为挑战同构缺陷）：墓碑落盘 —— 同一条「钱已到账、台账未落」的欠账
+                    // 跨重启可见（重启后新实例经上面的 isSettled 析取拦截重复发放）。
+                    // record 幂等（已有墓碑直接返回）；写失败降级为纯内存 + SEVERE，不抛出。
+                    if (plugin.getBehavioralClaimJournal() != null) {
+                        plugin.getBehavioralClaimJournal().record(claimKey);
+                    }
                     player.sendMessage(claimMessage(player, "daily.reward-claimed", payout));
                     player.sendMessage(plugin.getMessageUtil().getPlayerMessage(player,
                             "general.error", "message",

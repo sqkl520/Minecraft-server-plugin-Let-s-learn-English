@@ -130,10 +130,9 @@ class SeasonClaimFailureAndPayoutRobustnessTest {
         assertTrue(db.isSQLite(), "前置：必须走 SQLite 分支");
         when(plugin.getDatabaseManager()).thenReturn(db);
 
-        when(dataStore.getRankedPlayersForPeriod(anyInt(), any(LocalDate.class), any(LocalDate.class)))
-                .thenReturn(List.of());
-        when(dataStore.loadRankedPlayersForPeriod(anyInt(), any(LocalDate.class), any(LocalDate.class)))
-                .thenReturn(new PlayerDataStore.RankedPlayersLoad(List.of(), false));
+        // PAPI 三态化对账：refreshCacheSync 已切三态 4 参版，两态孤儿桩删除。
+        // 3 参重载仍被 Leaderboard 周/月榜展示路径调用（Leaderboard.java:97/102），
+        // 但本类不触 Leaderboard、也不驱动 refreshCache —— 无桩可写。
 
         season = new SeasonManager(plugin);
     }
@@ -274,7 +273,7 @@ class SeasonClaimFailureAndPayoutRobustnessTest {
      * 反射调 private {@code payReward}：它是纯函数式判定，没有更外的可观察面。
      *
      * <p>传进来的 player 必须 stub 出 {@code getUniqueId()} —— 成功路径会调
-     * {@code recordCoinsEarned}，那里会 {@code playerId.toString()}，null 会 NPE。
+     * {@code recordCoinsEarnedCents}，那里会 {@code playerId.toString()}，null 会 NPE。
      * 这与被测逻辑无关，是测试夹具的责任。
      */
     private double invokePayReward(Player player, long cents) {

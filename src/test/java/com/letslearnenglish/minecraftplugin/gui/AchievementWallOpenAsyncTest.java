@@ -70,7 +70,7 @@ import static org.mockito.Mockito.withSettings;
  * .open(player, targetId)}，而 {@code open} 同步走完：
  * {@code getUnlockedAchievements}（cache miss → SELECT 成就表）、
  * {@code getProgressSnapshot}（内部 {@code getPlayerStats} 可能触发 {@code loadPlayerData}
- * 的两段 SELECT + {@code getCoinsEarned} 一条 SELECT + {@code fetchSessionDays} 一条
+ * 的两段 SELECT + {@code getCoinsEarnedCents} 一条 SELECT + {@code fetchSessionDays} 一条
  * {@code player_sessions} 全历史 SELECT + {@code getConversationCount} /
  * {@code getWrongBookCleared} 的懒加载），以及逐条 {@code getUnlockedAt} /
  * {@code meetsPrerequisites}。看<b>离线玩家</b>时全部 cache-miss —— TPS 跟着点击手速走。
@@ -154,7 +154,7 @@ class AchievementWallOpenAsyncTest {
                 "getUnlockedAchievements",  // 成就表（cache miss 时 SELECT）
                 "getUnlockedAt",            // 逐条解锁时刻
                 "meetsPrerequisites",       // 逐条前置判定（内部可能 getPlayerStats）
-                "getCoinsEarned",           // 一条 SELECT
+                "getCoinsEarnedCents",      // 一条 SELECT（D6 改名）
                 "getPlayerStats",           // cache miss → loadPlayerData（两段 SELECT）
                 "getSessionDays",           // player_sessions 全历史
                 "getConversationCount",     // 懒加载

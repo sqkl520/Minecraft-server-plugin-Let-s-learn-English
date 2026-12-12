@@ -617,11 +617,22 @@ public class LearnCommand implements CommandExecutor, TabCompleter {
                     }
 
                     var achievements = plugin.getAchievementManager();
+                    // PAPI 三态化：成就读失败（IfKnown null = 读失败/缓存未加载）时
+                    // 整条拒绝（KEY_LOAD_FAILED），镜像上方 stats 守卫的形状 ——
+                    // 不再把「读不到」渲染成 0/total（零新 i18n 键，复用
+                    // command.stats-text.load-failed）。确认值直接复用一次 IfKnown
+                    // 的结果（零双读）。
+                    Integer unlockedIfKnown = (achievements != null)
+                            ? achievements.getUnlockedCountIfKnown(targetId)
+                            : null;
+                    if (achievements != null && unlockedIfKnown == null) {
+                        runTaskSafe(() -> sendTextStatsKey(sender,
+                                StatsTextFormatter.KEY_LOAD_FAILED));
+                        return;
+                    }
                     // achievements 为 null 只可能是运行时已拆（上面 isFullyEnabled 已拦），
-                    // 这里只做防御：不解引用，宁可少一行成就数。
-                    int unlocked = (achievements != null)
-                            ? achievements.getUnlockedCount(targetId)
-                            : 0;
+                    // 这里只做防御：不解引用，宁可少一行成就数（旧两态语义保留为防御分支）。
+                    int unlocked = unlockedIfKnown != null ? unlockedIfKnown : 0;
                     snapshot = new StatsTextFormatter.StatsSnapshot(
                             displayName,
                             stats.getTotalScore(),

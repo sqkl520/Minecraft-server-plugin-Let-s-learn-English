@@ -6,6 +6,7 @@ import com.letslearnenglish.minecraftplugin.core.progress.Leaderboard.Leaderboar
 import com.letslearnenglish.minecraftplugin.core.season.SeasonManager;
 import com.letslearnenglish.minecraftplugin.gui.identity.GuiViewKey;
 import com.letslearnenglish.minecraftplugin.gui.identity.PluginGuiHolder;
+import com.letslearnenglish.minecraftplugin.util.CoinsFormat;
 import com.letslearnenglish.minecraftplugin.util.MessageUtil;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
@@ -303,7 +304,7 @@ public class LeaderboardGUI {
                         break;
                 }
                 lore.add(ChatColor.translateAlternateColorCodes('&',
-                        scoreLabel.replace("{score}", String.valueOf(entry.score))));
+                        scoreLabel.replace("{score}", displayScore(tab, entry))));
                 lore.add("");
                 lore.add(ChatColor.translateAlternateColorCodes('&',
                         MessageUtil.getGuiMsg(messages, "leaderboard.click-hint")));
@@ -337,6 +338,26 @@ public class LeaderboardGUI {
         // inv；fillEmpty 放在全部 setItem 之后的最外层，晚者不覆盖信息牌（只填空槽）。
         GUIUtils.fillEmpty(inv);
         player.openInventory(inv);
+    }
+
+    /**
+     * 渲染一条榜单行的 {score} 值。
+     *
+     * <p>D6 修复：金币 tab（default 分支）的 entry 来自
+     * {@code getTopCoins} —— score 语义自改造起是<b>分</b>（1 元 = 100 分），
+     * 渲染层经 {@link CoinsFormat#displayCents} 换元显示（整元无小数、亚元
+     * 定宽两位小数）。其余 tab（words/combo/season）的 score 是计数单位，
+     * 原样透传——混用换算会把学习分/连击数除以 100。
+     *
+     * @param tab   当前 tab 下标（{@link #TAB_COINS_INDEX} 等）
+     * @param entry 榜单行
+     * @return 直接可放入 {score} 占位符的字符串
+     */
+    private static String displayScore(int tab, LeaderboardEntry entry) {
+        if (tab == TAB_COINS_INDEX) {
+            return CoinsFormat.displayCents(entry.score);
+        }
+        return String.valueOf(entry.score);
     }
 
     /**

@@ -35,6 +35,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -137,6 +139,15 @@ class SeasonRewardsReadFailureTriStateTest {
                 .thenReturn(mock(com.letslearnenglish.minecraftplugin.util.MessageUtil.class));
         when(plugin.getPlayerDataStore())
                 .thenReturn(mock(com.letslearnenglish.minecraftplugin.data.PlayerDataStore.class));
+
+        // PAPI 三态化对账：applyRelayedSettlement 末尾无条件调 refreshCacheSync()，
+        // 它走 4 参三态 loadRankedPlayersForPeriod —— 本类调度器是内联执行，未桩的
+        // record 返回类型会被 Mockito 折成 null，load.readFailed() 直接 NPE 冲上测试线程
+        //（镜像 SeasonLedgerPendingCapTest 的既有样板；readFailed=false 不产生 WARNING）。
+        when(plugin.getPlayerDataStore().loadRankedPlayersForPeriod(anyInt(), any(LocalDate.class),
+                any(LocalDate.class), anyBoolean()))
+                .thenReturn(new com.letslearnenglish.minecraftplugin.data.PlayerDataStore
+                        .RankedPlayersLoad(List.of(), false));
 
         when(onlinePlayer.getUniqueId()).thenReturn(PLAYER_A);
         when(onlinePlayer.isOnline()).thenReturn(true);

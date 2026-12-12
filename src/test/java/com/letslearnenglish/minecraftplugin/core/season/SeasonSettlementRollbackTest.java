@@ -766,8 +766,7 @@ class SeasonSettlementRollbackTest {
     }
 
     @Test
-    @DisplayName("F1：DB 层三态 —— player_sessions 不可读时两个 load 都报 readFailed=true，"
-            + "两态包装仍返回空（展示路径语义不变）")
+    @DisplayName("F1：DB 层三态 —— player_sessions 不可读时 load 报 readFailed=true")
     void readFailuresAreVisibleThroughBothLoads() {
         breakPlayerSessionsRead();
 
@@ -784,9 +783,9 @@ class SeasonSettlementRollbackTest {
                 10, LocalDate.now().minusDays(30), LocalDate.now());
         assertTrue(ranked.readFailed(),
                 "榜单查询失败同样必须 readFailed=true 喵（否则结算会写出空台账并当成成功）");
-        assertTrue(store.getRankedPlayersForPeriod(
-                10, LocalDate.now().minusDays(30), LocalDate.now()).isEmpty(),
-                "两态包装（周/月榜展示）失败时仍返回空列表喵");
+        // 两态 getRankedPlayersForPeriod 已从生产代码删除（PAPI 三态化批次的
+        // refreshCacheSync 同批切换；PlayerDataStore 上该方法保留给周/月榜展示路径），
+        // 本用例只验证三态读的 readFailed 方向喵。
     }
 
     // ==================================================================
@@ -876,14 +875,13 @@ class SeasonSettlementRollbackTest {
     }
 
     /**
-     * 榜单桩：<b>两个方法都要桩</b>——{@code runSettleSweep} 走三态版
-     * {@code loadRankedPlayersForPeriod}（F1 起），收尾的 {@code refreshCacheSync}
-     * 仍走两态版 {@code getRankedPlayersForPeriod}。只桩一个会让另一处返回 null
-     * （Mockito 默认值）→ NPE，把"桩没写全"伪装成"生产逻辑坏了"。
+     * 榜单桩（PAPI 三态化后对账）：{@code runSettleSweep} 与 {@code refreshCacheSync}
+     * 都走三态版 {@code loadRankedPlayersForPeriod}（后者带显式 4 参 {@code false}），
+     * 两态 {@code getRankedPlayersForPeriod} 在生产代码里已无调用点，孤儿桩一并删除 ——
+     * 只桩一个会让另一处返回 null（Mockito 默认值）→ NPE，把"桩没写全"伪装成
+     * "生产逻辑坏了"。
      */
     private void stubTop(List<LeaderboardEntry> entries) {
-        when(dataStore.getRankedPlayersForPeriod(anyInt(), any(LocalDate.class), any(LocalDate.class)))
-                .thenReturn(entries);
         when(dataStore.loadRankedPlayersForPeriod(anyInt(), any(LocalDate.class), any(LocalDate.class), anyBoolean()))
                 .thenReturn(new PlayerDataStore.RankedPlayersLoad(entries, false));
     }
@@ -892,8 +890,6 @@ class SeasonSettlementRollbackTest {
     private void stubTopReadFailure() {
         when(dataStore.loadRankedPlayersForPeriod(anyInt(), any(LocalDate.class), any(LocalDate.class), anyBoolean()))
                 .thenReturn(new PlayerDataStore.RankedPlayersLoad(List.of(), true));
-        when(dataStore.getRankedPlayersForPeriod(anyInt(), any(LocalDate.class), any(LocalDate.class)))
-                .thenReturn(List.of());
     }
 
     /**

@@ -256,7 +256,7 @@ public class ProfileGUI {
         // Achievement wall button — slot 18 (bottom-left) with count.
         // MC-2 模块门：progress-system/achievements 关闭时按钮不渲染（槽位留空）；
         // 点击侧（SocialListener）另有分支拒绝，渲染与点击同源 gating。
-        // L21：未解锁数走异步（getUnlockedCount 缓存 miss 时会全量查成就表），
+        // L21：未解锁数走异步（getUnlockedCountIfKnown 缓存 miss 时会全量查成就表），
         // 主线程只放标签 + 「加载中」占位。
         if (achievementsEnabled) {
             String achWallLabel = ChatColor.translateAlternateColorCodes('&', "&e&l" +
@@ -470,7 +470,7 @@ public class ProfileGUI {
      * L21：异步取主页所需的全部数据，回主线程一次性回填。
      *
      * <p><b>线程契约</b>：{@code getPlayerStats}（缓存 miss 时 {@code loadPlayerData}
-     * 要扫 {@code word_progress} + {@code player_data}）、{@code getUnlockedCount}
+     * 要扫 {@code word_progress} + {@code player_data}）、{@code getUnlockedCountIfKnown}
      * （miss 时全量查成就表）、{@code getDuelStatsWithStatus} / {@code getDuelWinStreak}
      * （{@code DatabaseManager#getDuelStatsWithStatus} 的 javadoc 明写禁止主线程调用）、以及 Vault 的
      * {@code getBalance}（多数经济实现背后是数据库）都是同步阻塞调用。因此本方法严格
@@ -518,6 +518,14 @@ public class ProfileGUI {
                 if (!hideResults) {
                     try {
                         stats = store.getPlayerStats(target);
+                        // PAPI 三态化（duel 先例 ②③）：读失败后补的空壳四字段全 0，
+                        // 不可当真值回填。isStatsUnloaded 紧跟 getPlayerStats 之后
+                        // （DataExporter 范式；cache miss 的 loadPlayerData 在那一步落
+                        // 失败标记，先读会漏判），纯内存零 IO。置 null → placeProfileData
+                        // 的既有 null 哨兵接管（daily.load-failed + 槽位停「加载中」）。
+                        if (stats != null && store.isStatsUnloaded(target)) {
+                            stats = null;
+                        }
                     } catch (Exception e) {
                         plugin.getLogger().log(Level.WARNING,
                                 "Failed to preload profile stats for " + target, e);
@@ -538,7 +546,10 @@ public class ProfileGUI {
                 Integer unlocked = null;
                 if (achievementsEnabled) {
                     try {
-                        unlocked = plugin.getAchievementManager().getUnlockedCount(target);
+                        // PAPI 三态化：IfKnown 的 null（读失败/缓存未加载）保持
+                        // unlocked=null → 既有 null 哨兵接管（不伪造 0/total）。
+                        unlocked = plugin.getAchievementManager()
+                                .getUnlockedCountIfKnown(target);
                     } catch (Exception e) {
                         plugin.getLogger().log(Level.WARNING,
                                 "Failed to preload achievement count for " + target, e);

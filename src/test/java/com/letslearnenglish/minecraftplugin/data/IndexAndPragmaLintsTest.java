@@ -244,9 +244,9 @@ class IndexAndPragmaLintsTest {
         }
 
         @Test
-        @DisplayName("idx_player_data_coins -> total_coins_earned")
+        @DisplayName("idx_player_data_coins -> total_coins_earned_cents")
         void coins() {
-            assertRegisteredOnce("idx_player_data_coins", "total_coins_earned");
+            assertRegisteredOnce("idx_player_data_coins", "total_coins_earned_cents");
         }
 
         @Test
@@ -288,7 +288,7 @@ class IndexAndPragmaLintsTest {
             String storeCode = stripComments(sourceOf(STORE));
             String all = dbCode + "\n" + storeCode;
 
-            String[] known = {"total_score", "total_coins_earned", "total_words_learned", "longest_streak"};
+            String[] known = {"total_score", "total_coins_earned_cents", "total_words_learned", "longest_streak"};
             List<String> orderByCols = new ArrayList<>();
             for (String col : known) {
                 if (all.contains("ORDER BY d." + col + " DESC")
@@ -297,7 +297,7 @@ class IndexAndPragmaLintsTest {
                 }
             }
             assertEquals(4, orderByCols.size(),
-                    "四个榜单排序列应当都能找到（total_score / total_coins_earned / "
+                    "四个榜单排序列应当都能找到（total_score / total_coins_earned_cents / "
                             + "total_words_learned / longest_streak），实际找到 " + orderByCols
                             + "。若查询被改名，本测试与索引都要同步更新。");
 

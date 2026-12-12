@@ -162,18 +162,18 @@ SQLite 是 WAL 模式，**热备份不要直接 `cp`** 数据库文件，用 `VA
 **看日志。** 语言文件合并成功会打一条 INFO：
 
 ```
-Merged messages/zh.yml (v26 -> v28): <保留数> user value(s) kept, <新增数> new key(s) added,
+Merged messages/zh.yml (v26 -> v29): <保留数> user value(s) kept, <新增数> new key(s) added,
 <废弃数> obsolete key(s) kept, <冲突数> type conflict(s) resolved (pre-upgrade snapshot: messages/zh.yml.bak)
 ```
 
-`en.yml` 会有一条同形的。括号里的 `v26 -> v28` 是**语言文件的 `config-version`**，不是插件版本；
+`en.yml` 会有一条同形的。括号里的 `v26 -> v29` 是**语言文件的 `config-version`**，不是插件版本；
 你从更老的版本升上来时，左边的数字会更小。关键是「`new key(s) added`」这一项要大于 0。
 
 词库被替换时会打一条 WARNING：`Built-in word banks upgraded to ...`。
 
 **再看文件。** 直接打开 `plugins/LetsLearnEnglish/messages/zh.yml`：
 
-- 头部的 `config-version` 已变成 `28`
+- 头部的 `config-version` 已变成 `29`（恒等于 JAR 内 `messages/zh.yml` 头部的 `config-version`）
 - 同目录下多出了 `zh.yml.bak`
 - 新增的键能搜到（例如搜 `answer-` 开头的键）
 
@@ -239,7 +239,7 @@ Merged messages/zh.yml (v26 -> v28): <保留数> user value(s) kept, <新增数>
 - **学习统计 HTTP 仪表盘** —— 基于 ECharts 的 Web 面板，IP 白名单（含 CIDR）+ HTTP Basic Auth 双层防护
 - **模块级开关（9 个）** —— word-system / ai-chat / duel / checkin / daily-challenges / leaderboard / achievements / rewards + progress-system 伞开关；统一「入口隐藏 + 事件静默 + 数据永不删」三层语义，`/lea reload` 即时生效
 - **多语言** —— 中英文界面切换（主菜单内二次确认），可自定义消息前缀
-- **中文全注释配置** —— `config.yml` 836 行，每个键都写明行为和副作用
+- **中文全注释配置** —— `config.yml` 857 行，每个键都写明行为和副作用
 
 ### 运维
 
@@ -327,8 +327,10 @@ Merged messages/zh.yml (v26 -> v28): <保留数> user value(s) kept, <新增数>
 主要配置项（`config.yml`，全中文注释）：
 
 ```yaml
-general:
+server:
   enabled: true           # 子服总开关（多子服时生存服/PVP 服常设 false）
+
+general:
   language: "zh"          # 默认语言 (zh/en)
   check-updates: true     # 启动时检查更新
 
@@ -471,7 +473,7 @@ SQLite 的 `DELETE` / `UPDATE` 只把页面标记为可复用，**不会把空�
 | 层 | 用了什么 |
 |---|---|
 | 服务端 | Paper 1.21.4 – 1.21.11（Java 21）／ Paper 26.1+（Java 25） |
-| 语言 | Java 21（105 个源文件，约 59,600 行） |
+| 语言 | Java 21（112 个源文件，约 63,100 行） |
 | 数据库 | SQLite（默认，shade 内置）／ MySQL（`mysql-connector-j` 已 shade 进 JAR） |
 | AI | DeepSeek API，`java.net.http.HttpClient`，异步 + 每玩家限流 |
 | 测试 | JUnit 5 + Mockito，**2102 条**测试 + JaCoCo 覆盖率门禁（当前行覆盖 56.21%，11799/20990） |

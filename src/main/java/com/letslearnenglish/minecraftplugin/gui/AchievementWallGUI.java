@@ -43,7 +43,7 @@ import java.util.logging.Level;
  *
  * <p>改动前 {@link #open} 在主线程同步走完 {@code getUnlockedAchievements}（cache miss
  * 时 SELECT 成就表）+ {@code getProgressSnapshot}（内部 {@code getPlayerStats} 可能触发
- * {@code loadPlayerData} 的两段 SELECT、{@code getCoinsEarned} 一条 SELECT、
+ * {@code loadPlayerData} 的两段 SELECT、{@code getCoinsEarnedCents} 一条 SELECT、
  * {@code fetchSessionDays} 一条 {{@code player_sessions}} 全历史 SELECT、
  * {@code getConversationCount} / {@code getWrongBookCleared} 各自的懒加载），
  * 外加每次 {@code getUnlockedAt} / {@code meetsPrerequisites} 的逐条查询。

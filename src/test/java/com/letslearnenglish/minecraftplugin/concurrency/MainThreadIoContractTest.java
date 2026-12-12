@@ -193,11 +193,16 @@ class MainThreadIoContractTest {
             "getTodayAnswerCount", "getTodayAiRound", "getConversationCount",
             "getLastReviewTimes", "getReviewCounts", "getMasteredWords", "getRecentlyAnsweredWords",
             // ---- DatabaseManager：全部是 JDBC ----
-            "getCoinsEarned", "getChatHistoryCount", "getChatSessions", "getChatSession",
+            // D6 改名注记：getCoinsEarned → getCoinsEarnedCents（读面全部换成 cents 版，
+            // 方法名收口靠编译器；本名单登记的是「主线程禁止调用」的名字，必须随真实
+            // 方法名同步，否则该读面在主线程上就对 lint 隐形）。
+            "getCoinsEarnedCents", "getChatHistoryCount", "getChatSessions", "getChatSession",
             "getSessionPreview", "getChatFeedback",
             "getDuelStatsWithStatus", "getDuelWinStreak",
             "getOnboardingStep", "loadOnboardingStep",
-            "getCheckInData", "loadCheckInData",
+            // 两态 getCheckInData 已删除（PAPI 三态化批次，墓碑见 DatabaseManager）；
+            // 名单里只保留三态 loadCheckInData。
+            "loadCheckInData",
             "loadCheerers", "getCheerers", "countUnreadCheers", "getCheerStatsRow",
             // D4：广场打开路径上那次「有界同步查询」（plan-social §3.2 已接受，但此前
             // 不在任何门禁覆盖内 —— 它是本 lint 的隐形人）。收进名单后调用点才可见：
@@ -211,7 +216,7 @@ class MainThreadIoContractTest {
             "getTopCoins", "getTopWordsLearned", "getTopCombo",
             "getClassByName", "listClasses", "getClassMembers", "getPlayerClassId",
             "getClassMemberCount",
-            "getLast7DaysStats", "getTodayActivePlayers", "getTotalCoinsEarned", "getTotalWordCount",
+            "getLast7DaysStats", "getTodayActivePlayers", "getTotalCoinsEarnedCents", "getTotalWordCount",
             "loadMinSeasonId", "loadSeasonsWithOwedLedger", "getSettledSeason",
             "loadSessionParticipants", "getSessionParticipants",
             // ---- R31 新增：DailyChallengeManager 的<b>门面</b>方法 ----
@@ -413,23 +418,23 @@ class MainThreadIoContractTest {
         @Test
         @DisplayName("剥注释：干净方法里塞一条 // getDatabaseManager().xxx() → 仍然绿")
         void commentsAreStripped() {
-            // 注释里两种形态都要放：接收者链（getDatabaseManager().getCoinsEarned）与
+            // 注释里两种形态都要放：接收者链（getDatabaseManager().getCoinsEarnedCents）与
             // 裸调用（loadProfileSettings）。后者尤其重要 —— 本仓真正的主线程 IO 入口
             // 常常是包装方法的裸调用，注释里也最常被这样引用。
             String withComment = "void render() {\n"
-                    + "  // R18 修复前这里是 getDatabaseManager().getCoinsEarned(id);\n"
+                    + "  // R18 修复前这里是 getDatabaseManager().getCoinsEarnedCents(id);\n"
                     + "  /* 也不要 loadProfileSettings(id); */\n"
                     + "  draw();\n"
                     + "}\n";
             assertTrue(detectAll(withComment, Policy.defaults()).isEmpty(),
-                    "注释里的 getDatabaseManager().getCoinsEarned( 与 loadProfileSettings( 被判成了违规喵 —— "
+                    "注释里的 getDatabaseManager().getCoinsEarnedCents( 与 loadProfileSettings( 被判成了违规喵 —— "
                             + "本仓的说明文字里到处写着被禁的方法名（本类的 javadoc 就在讲这件事），"
                             + "不剥注释的话整条 lint 会被自己的注释满足/推翻。"
                             + "实际命中：" + detectAll(withComment, Policy.defaults()));
 
             // 反向：去掉注释符后<b>必须变红</b>（证明上一条不是因为「根本没扫到」才绿的）。
             String asCode = "void render() {\n"
-                    + "  plugin.getDatabaseManager().getCoinsEarned(id);\n"
+                    + "  plugin.getDatabaseManager().getCoinsEarnedCents(id);\n"
                     + "  loadProfileSettings(id);\n"
                     + "  draw();\n"
                     + "}\n";
@@ -446,11 +451,11 @@ class MainThreadIoContractTest {
         @Test
         @DisplayName("剥字符串：日志/文案里的方法名不得被判为违规")
         void literalsAreStripped() {
-            // 刻意写成<b>带括号的调用形态</b>：只有 `getCoinsEarned` 这种裸名字的话，
+            // 刻意写成<b>带括号的调用形态</b>：只有 `getCoinsEarnedCents` 这种裸名字的话，
             // 即使不剥字符串也不会命中（名单规则要求后面跟 `(`）—— 那样这条自检就是
             // 自证桩，`mutationLiteralStrippingRemoved` 也永远杀不死。
             String snippet = "void logIt() {\n"
-                    + "  logger.warning(\"slow path: getDatabaseManager().getCoinsEarned(id) returned 0\");\n"
+                    + "  logger.warning(\"slow path: getDatabaseManager().getCoinsEarnedCents(id) returned 0\");\n"
                     + "  send(\"loadProfileSettings(id) failed\");\n"
                     + "}\n";
             assertTrue(detectAll(snippet, Policy.defaults()).isEmpty(),
@@ -524,7 +529,7 @@ class MainThreadIoContractTest {
             // runOnMain 是本仓自己的「切回主线程」包装，与 runTask 同待遇
             String viaRunOnMain = "void open() {\n"
                     + "  scheduler.runTaskAsynchronously(plugin, () -> {\n"
-                    + "    runOnMain(scheduler, () -> store.getCoinsEarned(id));\n"
+                    + "    runOnMain(scheduler, () -> store.getCoinsEarnedCents(id));\n"
                     + "  });\n"
                     + "}\n";
             assertFalse(detectAll(viaRunOnMain, Policy.defaults()).isEmpty(),
@@ -716,7 +721,7 @@ class MainThreadIoContractTest {
             for (String must : new String[] {
                     "loadSquareData → countActiveSquareEntries",
                     "loadWrongBook → getWrongBookEntries",
-                    "loadSquareData → getCoinsEarned"}) {
+                    "loadSquareData → getCoinsEarnedCents"}) {
                 assertTrue(newlyReported.contains(must),
                         "变异后没有报出「" + must + "」喵 —— 白名单豁免对这条查询不起作用"
                                 + "（要么它根本不在被豁免的方法里，要么该方法体没被解析到）。"
@@ -729,7 +734,7 @@ class MainThreadIoContractTest {
         @DisplayName("变异 M2：不剥注释 → 注释里的调用被当成违规（自检用例变红）")
         void mutationCommentStrippingRemoved() {
             String snippet = "void render() {\n"
-                    + "  // 修复前：getDatabaseManager().getCoinsEarned(id);\n"
+                    + "  // 修复前：getDatabaseManager().getCoinsEarnedCents(id);\n"
                     + "  draw();\n"
                     + "}\n";
             assertTrue(detectAll(snippet, Policy.defaults()).isEmpty(),
@@ -758,10 +763,10 @@ class MainThreadIoContractTest {
         @Test
         @DisplayName("变异 M4：不剥字符串 → 日志里的调用形态被误报")
         void mutationLiteralStrippingRemoved() {
-            // 片段必须写成<b>带括号的调用形态</b>（getCoinsEarned(id)），
+            // 片段必须写成<b>带括号的调用形态</b>（getCoinsEarnedCents(id)），
             // 否则名单规则（要求后面跟 `(`）根本不会命中，这个变异永远杀不死 —— 假变异。
             String snippet = "void logIt() {\n"
-                    + "  logger.warning(\"slow: getCoinsEarned(id) returned 0\");\n"
+                    + "  logger.warning(\"slow: getCoinsEarnedCents(id) returned 0\");\n"
                     + "}\n";
             assertTrue(detectAll(snippet, Policy.defaults()).isEmpty(),
                     "默认策略下字符串应被剥掉、判干净");
@@ -777,7 +782,7 @@ class MainThreadIoContractTest {
             // 注：翻转逻辑由 SYNC_DISPATCH 集合驱动，这里用「清空该集合」等价表达
             String nested = "void open() {\n"
                     + "  scheduler.runTaskAsynchronously(plugin, () -> {\n"
-                    + "    runOnMain(() -> store.getCoinsEarned(id));\n"
+                    + "    runOnMain(() -> store.getCoinsEarnedCents(id));\n"
                     + "  });\n"
                     + "}\n";
             assertFalse(detectAll(nested, Policy.defaults()).isEmpty(),

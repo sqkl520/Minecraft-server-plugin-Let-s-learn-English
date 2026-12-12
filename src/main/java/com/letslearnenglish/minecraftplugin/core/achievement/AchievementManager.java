@@ -108,14 +108,36 @@ public class AchievementManager {
 
     /**
      * Check if a player has unlocked an achievement.
+     *
+     * <p>视图层口径（未知折成 {@code false}）。发布面（PAPI 计数等必须区分
+     * 「读失败/未加载」与「已确认未解锁」的调用方）必须改用
+     * {@link #hasAchievementIfKnown}。
      */
     public boolean hasAchievement(UUID playerId, Achievement achievement) {
+        Boolean known = hasAchievementIfKnown(playerId, achievement);
+        return known != null && known;
+    }
+
+    /**
+     * {@link #hasAchievement} 的三态版（PAPI 发布面专用）：
+     * {@code null} = 读失败 / 缓存未加载（「还不知道」）；
+     * {@code false} = <b>已确认</b>未解锁；{@code true} = 已解锁。
+     *
+     * <p>内部沿用既有 load-then-get 形状：先读 {@link #unlockedCache}，miss 则
+     * {@link #loadPlayerAchievements} 后再读。由于 loadPlayerAchievements 读失败
+     * 时不落缓存（A6-1），第二次 get 仍为 {@code null} 即「未知」，与「已确认
+     * {@code false}」（缓存已加载、集合里没有该 id）可区分。
+     *
+     * <p>视图层（ProfileGUI 旧路径 / LetsLearnEnglishAPI / 报告）应继续用旧方法，
+     * 旧方法现委托本方法把未知折成 {@code false} —— 两层的差异只在「未知」的处置。
+     */
+    public Boolean hasAchievementIfKnown(UUID playerId, Achievement achievement) {
         Set<String> unlocked = unlockedCache.get(playerId);
         if (unlocked == null) {
             loadPlayerAchievements(playerId);
             unlocked = unlockedCache.get(playerId);
         }
-        return unlocked != null && unlocked.contains(achievement.getId());
+        return unlocked != null ? unlocked.contains(achievement.getId()) : null;
     }
 
     /**
@@ -139,14 +161,36 @@ public class AchievementManager {
 
     /**
      * Get the count of unlocked achievements for a player.
+     *
+     * <p>视图层口径（未知折成 {@code 0}，0 基契约冻结）。发布面（PAPI 计数等必须区分
+     * 「读失败/未加载」与「已确认 0」的调用方）必须改用
+     * {@link #getUnlockedCountIfKnown}。
      */
     public int getUnlockedCount(UUID playerId) {
+        Integer known = getUnlockedCountIfKnown(playerId);
+        return known == null ? 0 : known;
+    }
+
+    /**
+     * {@link #getUnlockedCount} 的三态版（PAPI 发布面专用）：
+     * {@code null} = 读失败 / 缓存未加载（「还不知道」）；
+     * 非 null = <b>已确认</b>的解锁数（0 是合法的确认值）。
+     *
+     * <p>内部沿用既有 load-then-get 形状：先读 {@link #unlockedCache}，miss 则
+     * {@link #loadPlayerAchievements} 后再读。由于 loadPlayerAchievements 读失败
+     * 时不落缓存（A6-1），第二次 get 仍为 {@code null} 即「未知」，与「已确认 0」
+     * （缓存已加载、空集合）可区分。
+     *
+     * <p>视图层（ProfileGUI 旧路径 / API / 报告）应继续用旧方法 —— 旧方法现委托
+     * 本方法把未知折成 0，两层共享同一次加载，零双读。
+     */
+    public Integer getUnlockedCountIfKnown(UUID playerId) {
         Set<String> unlocked = unlockedCache.get(playerId);
         if (unlocked == null) {
             loadPlayerAchievements(playerId);
             unlocked = unlockedCache.get(playerId);
         }
-        return unlocked != null ? unlocked.size() : 0;
+        return unlocked != null ? unlocked.size() : null;
     }
 
     /**
@@ -514,9 +558,12 @@ public class AchievementManager {
         // 先 recordSession（R-30）后判定——review_words 与 COUNT(DISTINCT) 自动吃到今天。
         checkReviewStreak(playerId);
         checkStudyDays(playerId);
-        long totalCoins = plugin.getDatabaseManager().getCoinsEarned(playerId);
-        if (totalCoins >= 500) tryUnlock(playerId, Achievement.COINS_500);
-        if (totalCoins >= 5000) tryUnlock(playerId, Achievement.COINS_5000);
+        // D6 修复：读的是分（1 元 = 100 分），目标值（Achievement.COINS_500.target）
+        // 也已换成同单位的分（50_000 / 500_000）——分界精确到分，49999 分不解锁、
+        // 50000 分解锁。
+        long totalCoinsCents = plugin.getDatabaseManager().getCoinsEarnedCents(playerId);
+        if (totalCoinsCents >= Achievement.COINS_500.getTarget()) tryUnlock(playerId, Achievement.COINS_500);
+        if (totalCoinsCents >= Achievement.COINS_5000.getTarget()) tryUnlock(playerId, Achievement.COINS_5000);
     }
 
     /**
@@ -697,10 +744,14 @@ public class AchievementManager {
                         current = stats.getTotalSessions();
                     }
                     case COINS_EARNED -> {
+                        // D6 修复：库内是分，成就墙进度保持「元」口径（玩家可见进度
+                        // 观感零变化：499 元 → 49900 分，/100 整除回 499 后与 target 500 比较）。
+                        // 先 /100 再进 int：分值最大可到 Long 量级，直接 cast 会溢出。
                         if (coinsEarned < 0) {
-                            coinsEarned = plugin.getDatabaseManager().getCoinsEarned(targetId);
+                            coinsEarned = plugin.getDatabaseManager().getCoinsEarnedCents(targetId);
                         }
-                        current = (int) Math.min(Integer.MAX_VALUE, coinsEarned);
+                        long coinsInYuan = coinsEarned / 100;
+                        current = (int) Math.min(Integer.MAX_VALUE, coinsInYuan);
                     }
                     case CONVERSATIONS -> current = playerDataStore.getConversationCount(targetId);
                     case DAILY_STREAK -> {
@@ -733,7 +784,15 @@ public class AchievementManager {
             } catch (Exception e) {
                 current = 0;
             }
-            snapshot.put(a, new int[]{current, a.getTarget()});
+            // D6 修复：金币成就的 target 在 enum 里是「分」（与判定同单位），而本快照的
+            // current 上面已 /100 整除回「元」——玩家可见进度保持元口径（观感零变化）。
+            // 因此金币两行的 target 也要 /100 回元，否则进度条会出现「current 499 /
+            // target 50000」的单位错位。其余成就的 target 本来就是计数单位，原样透传。
+            int target = a.getTarget();
+            if (a.getProgressSource() == Achievement.ProgressSource.COINS_EARNED) {
+                target = target / 100;
+            }
+            snapshot.put(a, new int[]{current, target});
         }
         return snapshot;
     }

@@ -23,6 +23,7 @@ import com.letslearnenglish.minecraftplugin.core.social.SocialManager;
 import com.letslearnenglish.minecraftplugin.core.progress.ProgressManagerImpl;
 import com.letslearnenglish.minecraftplugin.core.word.WordLearningManager;
 import com.letslearnenglish.minecraftplugin.core.word.WordManagerImpl;
+import com.letslearnenglish.minecraftplugin.data.ClaimSettlementJournal;
 import com.letslearnenglish.minecraftplugin.data.DatabaseManager;
 import com.letslearnenglish.minecraftplugin.data.PlayerDataStore;
 import com.letslearnenglish.minecraftplugin.listener.ChatAnswerListener;
@@ -160,6 +161,19 @@ public final class LetsLearnEnglish extends JavaPlugin {
      * 定级 LOW：Bukkit 的启动/停用链自带 happens-before，正常路径撞不上。
      */
     private volatile DailyChallengeManager dailyChallengeManager;
+
+    /**
+     * N9（行为挑战同构缺陷）：行为挑战领取「钱已到账、台账未落」欠账的跨重启墓碑载体。
+     *
+     * <p>与 {@link DailyChallengeManager} 的单词挑战 journal（{@code wordClaimJournal}）
+     * 同构、独立文件（{@code behavioral_claim_settlement_journal.txt}）：独立是因为两条
+     * 欠账的生命周期出口不同（行为挑战按 claimKey 裁剪、单词挑战按 rollover 全清），
+     * 混一个文件会让两侧的 clearAll 互相擦对方的账。禁用模式（dataFolder 为 null）下
+     * 全内存工作。volatile 纪律与 {@link #dailyChallengeManager} 同款：主线程装配写、
+     * 主线程点击链读（isSettled / record / discardIf 都不进 DB），正常路径不跨线程，
+     * volatile 只是既有纪律的补齐。
+     */
+    private volatile ClaimSettlementJournal behavioralClaimJournal;
 
     private DuelManager duelManager;
 
@@ -408,6 +422,13 @@ public final class LetsLearnEnglish extends JavaPlugin {
         this.chatScenarioListener = new ChatScenarioListener(this, aiChatManager);
         this.guiNavigationManager = new GuiNavigationManager();
         this.dailyChallengeManager = new DailyChallengeManager(this, wordManager);
+        // N9：行为挑战墓碑载体 —— 只存 (dataFolder, fileName, logger) 三个引用，无 I/O、
+        // 无建表（构造器内的加载只在文件已存在时读一次）。构造点与 dailyChallengeManager
+        // 相邻，MiscGUIListener 与 AdminCommandHandler 均经 getter 取用（不各自 new，
+        // 保证两处读写的是同一份墓碑镜像）。
+        File df = getDataFolder();
+        this.behavioralClaimJournal = new ClaimSettlementJournal(df == null ? null : df.toPath(),
+                "behavioral_claim_settlement_journal.txt", getLogger());
         this.progressManager = new ProgressManagerImpl(this, playerDataStore);
 
         this.duelManager = new DuelManager(this);
@@ -841,6 +862,7 @@ public final class LetsLearnEnglish extends JavaPlugin {
         this.socialListener = null;
         this.guiNavigationManager = null;
         this.dailyChallengeManager = null;
+        this.behavioralClaimJournal = null;
         this.progressManager = null;
         this.duelManager = null;
         this.checkInManager = null;
@@ -1869,6 +1891,16 @@ public final class LetsLearnEnglish extends JavaPlugin {
 
     public DailyChallengeManager getDailyChallengeManager() {
         return dailyChallengeManager;
+    }
+
+    /**
+     * N9：行为挑战结算墓碑载体（{@code behavioral_claim_settlement_journal.txt}）。
+     * {@code MiscGUIListener} 的领取闸门 / WRITE_FAILED 记录 / 跨天裁剪与
+     * {@code AdminCommandHandler} 的 /lea reset 清理都经本 getter 取用 ——
+     * 单一实例，禁止调用方各自 new（否则两份镜像互不可见，闸门失效）。
+     */
+    public ClaimSettlementJournal getBehavioralClaimJournal() {
+        return behavioralClaimJournal;
     }
 
     public DuelManager getDuelManager() {

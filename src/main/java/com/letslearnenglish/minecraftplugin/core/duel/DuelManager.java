@@ -20,6 +20,7 @@ import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.scheduler.BukkitTask;
 
+import java.time.LocalDate;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
@@ -816,22 +817,26 @@ public class DuelManager {
     }
 
     /**
-     * R10：把一场战绩异步写入 {@code duel_stats}。
+     * R10 + 写侧幂等化：把一场战绩异步写入 {@code duel_stats}。
      *
      * <p><b>线程契约</b>：唯一调用点 {@link #endDuel(DuelRoom)} 在主线程
      * （submitAnswer 由 ChatAnswerListener 的 {@code runTask} 回调驱动，超时路径
      * 走 {@code runTaskTimer}，均在主线程）。{@code DatabaseManager.recordDuelResult}
-     * 是同步阻塞写且全程持 {@code connectionLock}（该锁同时被周期保存/其他异步
-     * 读共享），在主线程直接调会在磁盘慢/MySQL 抖动时卡 TPS —— 故一律派发到
-     * Bukkit 异步线程，与 {@code AchievementManager.checkHelpAchievement}、
+     * 是同步阻塞写（含最多约 250ms 的退避重试）且全程持 {@code connectionLock}
+     * （该锁同时被周期保存/其他异步读共享），在主线程直接调会在磁盘慢/MySQL 抖动时
+     * 卡 TPS —— 故一律派发到 Bukkit 异步线程，与 {@code AchievementManager.checkHelpAchievement}、
      * {@code ReportGenerator.runAsync} 的既有纪律同源。
      *
-     * <p>参数在此刻已全部捕获为值（UUID/int），异步体不触碰 {@code DuelRoom} ——
+     * <p><b>结算时刻快照</b>：{@code duelUid}（幂等键）与 {@code duelDate} / {@code createdAt}
+     * 都在主线程、handoff 登记之前定格为值 —— 异步体与 3 次重试绝不重新采样时间
+     * （跨午夜/跨秒会打乱 duel_date 分桶与连胜排序），也不再有"异步体里现生成"的时点漂移。
+     *
+     * <p>参数在此刻已全部捕获为值（UUID/int/String/long），异步体不触碰 {@code DuelRoom} ——
      * 主线程的 {@code cleanup(room)} 会拆解房间状态，跨线程读房间字段是数据竞争。
      *
      * <p>关服/停用窗口：经 {@link SchedulerGuard#runAsync} 派发（调度器已关闭时
      * 静默放弃，不会抛 IllegalStateException 冒泡进结算路径）。此时仅丢这一条
-     * 历史战绩，胜负播报/成就/奖励均已先行完成。
+     * 历史战绩 —— 胜负结果已在主线程定格，结算与播报不受影响。
      */
     private void recordDuelResultAsync(UUID winnerId, UUID loserId,
                                        int winnerScore, int loserScore) {
@@ -844,12 +849,24 @@ public class DuelManager {
         if (db == null) {
             return; // 极端初始化顺序（DB 未就位）：放弃落库，不挡结算
         }
+        // 结算时刻快照（主线程）：幂等键 + 时间戳。重试不重采样，见类注释。
+        UUID duelUid = UUID.randomUUID();
+        String duelDate = LocalDate.now().toString();
+        long createdAt = System.currentTimeMillis();
         // F1: 登记完成点，shutdown() 才能等到这次 UPSERT。
         CompletableFuture<Void> handoff = new CompletableFuture<>();
         inflightDuelStats.add(handoff);
         SchedulerGuard.runAsync(plugin, () -> {
             try {
-                db.recordDuelResult(winnerId, loserId, winnerScore, loserScore);
+                boolean ok = db.recordDuelResult(duelUid, winnerId, loserId,
+                        winnerScore, loserScore, duelDate, createdAt);
+                if (!ok) {
+                    // 3 次重试耗尽 / 关库窗口 / 中断：这一场胜场彻底没写进去。
+                    // 无栈终态 WARNING —— DB 层每次失败已带栈，这里只补"彻底丢了"的终态信号。
+                    plugin.getLogger().warning("Duel result lost after retries duelUid=" + duelUid
+                            + " winner=" + winnerId + " loser=" + loserId
+                            + " — one finished duel missing from duel_stats");
+                }
             } catch (RuntimeException e) {
                 // DB 层已把 SQLException 降级为 WARNING；这里兜非 SQL 异常
                 // （如重连失败的 RuntimeException），绝不让结算链受损。

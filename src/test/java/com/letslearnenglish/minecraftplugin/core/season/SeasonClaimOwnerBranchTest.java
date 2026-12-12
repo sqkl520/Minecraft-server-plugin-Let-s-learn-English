@@ -429,8 +429,7 @@ class SeasonClaimOwnerBranchTest {
     }
 
     private void stubTop(List<LeaderboardEntry> entries) {
-        when(dataStore.getRankedPlayersForPeriod(anyInt(), any(LocalDate.class), any(LocalDate.class)))
-                .thenReturn(entries);
+        // PAPI 三态化对账：refreshCacheSync 已切三态 4 参版，两态孤儿桩删除。
         when(dataStore.loadRankedPlayersForPeriod(
                 anyInt(), any(LocalDate.class), any(LocalDate.class), anyBoolean()))
                 .thenReturn(new PlayerDataStore.RankedPlayersLoad(entries, false));

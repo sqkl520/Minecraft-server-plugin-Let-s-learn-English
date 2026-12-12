@@ -35,10 +35,12 @@ import com.letslearnenglish.minecraftplugin.LetsLearnEnglish;
 import com.letslearnenglish.minecraftplugin.config.ConfigManager;
 
 /**
- * <b>R22-D2：{@code getCoinsEarned} 的「失败」与「确实是 0」在返回值上同形。</b>
+ * <b>R22-D2：{@code getCoinsEarnedCents}（D6 改名前为 {@code getCoinsEarned}）的
+ * 「失败」与「确实是 0」在返回值上同形。</b>
  *
  * <h2>缺陷本体（已核实，非推测）</h2>
- * {@code DatabaseManager.getCoinsEarned}（{@code :2944-2957}）在 {@code SQLException} 分支
+ * {@code DatabaseManager.getCoinsEarned}（{@code :2944-2957}，D6 改造后为
+ * {@code getCoinsEarnedCents}）在 {@code SQLException} 分支
  * {@code return 0L}，与「这个玩家确实赚了 0 枚」<b>逐字节同形</b>。同一个 {@code 0L}
  * 至少承载三种输入：
  *
@@ -58,7 +60,7 @@ import com.letslearnenglish.minecraftplugin.config.ConfigManager;
  * 形态（{@code :144}），{@code scheduleCoinsLoad} 的 javadoc（{@code :486-489}）逐字承诺
  * 「<b>绝不</b>把失败折成 0 写进缓存 —— 那会把「不知道」固化成「确实是 0」」。
  *
- * <p>但那段 {@code catch (RuntimeException)} <b>收不到</b> SQL 失败：{@code getCoinsEarned}
+ * <p>但那段 {@code catch (RuntimeException)} <b>收不到</b> SQL 失败：{@code getCoinsEarnedCents}
  * 在内部就把 {@code SQLException} 吃成 {@code 0L} <b>正常返回</b>了。于是
  * 「绝不折成 0」的代码是<b>死的</b>，三态在上游被静默压平，且失败值走的是
  * {@code COINS_CACHE_TTL_MILLIS = 60s}（"确认值"TTL）而不是
@@ -75,7 +77,8 @@ import com.letslearnenglish.minecraftplugin.config.ConfigManager;
  *   <li><b>{@link CollapseInRealDatabase}（绿，真 SQLite）</b> —— 钉的是<b>仍然成立、
  *       且任何修法都不该破坏</b>的事实：三种输入在当前 API 上确实塌成同一个 {@code 0L}。
  *       这是缺陷存在的<b>证据</b>（不是对它的认可）。修法 B 落地后本条仍须绿 ——
- *       {@code getCoinsEarned} 作为退化视图本来就该继续返回 0。</li>
+ *       {@code getCoinsEarnedCents}（D6 改名前 {@code getCoinsEarned}）作为退化视图
+ *       本来就该继续返回 0。</li>
  *   <li><b>{@link RiskDirectionLints}（结构 lint）</b> —— 钉住我给出的定级依据：
  *       「0 不会误撤销成就」这条<b>安全性论断</b>必须有守卫，否则将来某次重构加了撤销
  *       路径，定级就该从 MEDIUM 升上去，而没人会想起这条报告。</li>
@@ -85,9 +88,9 @@ import com.letslearnenglish.minecraftplugin.config.ConfigManager;
  * <p>{@code db.shutdown()} 之后 {@code getConnection()} 返回 EH-01 的 {@code UNAVAILABLE}
  * 代理，其 {@code prepareStatement} <b>真的抛 SQLException</b>。这是一条不打桩、不反射、
  * 走生产代码的失败注入 —— 比 {@code thenThrow} 强：它证明「失败 → 0」的折叠发生在
- * {@code getCoinsEarned} 的真实控制流里，而不是我 mock 出来的。
+ * {@code getCoinsEarnedCents} 的真实控制流里，而不是我 mock 出来的。
  */
-@DisplayName("R22-D2 — getCoinsEarned 的「失败」与「确实是 0」同形")
+@DisplayName("R22-D2 — getCoinsEarnedCents（原 getCoinsEarned）的「失败」与「确实是 0」同形")
 class CoinsEarnedFailureDirectionTest {
 
     private static final String PREFIX = "lle_";
@@ -143,49 +146,52 @@ class CoinsEarnedFailureDirectionTest {
          * <p>这不是三条独立断言，而是<b>一次塌陷的证明</b>：只要有一条与其它两条不同，
          * 缺陷就不存在（说明 API 已经能区分）。所以最后统一比较，失败消息直接指出
          * 「API 已能区分，请更新 R22-D2 报告」。
+         *
+         * <p>D6 改名注记：本用例换调 {@code getCoinsEarnedCents}（分版读面，两态折叠
+         * 语义零改动）；0L 契约不变 —— 「无行 / 确认 0 / 读失败」仍塌成同一个 0。
          */
         @Test
-        @DisplayName("G1：无行 / 赚过 0 枚 / 读失败 —— 三者返回值全等")
+        @DisplayName("G1：无行 / 赚过 0 枚 / 读失败 —— 三者返回值全等（分版读面同形）")
         void threeInputsCollapseToOneValue() {
             // ① 无行：全新的 UUID，player_data 里没有任何记录。
             UUID neverPlayed = UUID.fromString("00000000-0000-0000-0000-00000000ba5e");
-            long noRow = db.getCoinsEarned(neverPlayed);
+            long noRow = db.getCoinsEarnedCents(neverPlayed);
             assertEquals(0L, noRow, "无行必须是 0 —— 这一态语义上确实是「没赚过」");
 
             // ② 查询成功、列值为 0：行存在且列值为 0。
-            //    ⚠ 不能用 recordCoinsEarned(p, 0.0) 建行 —— adjustCoins 对 amount <= 0
-            //    是「无需写入」早退（:2923 返回 true，**不执行任何 SQL**），行不会被建出来，
+            //    ⚠ 不能用 recordCoinsEarnedCents(p, 0) 建行 —— adjustCoins 对 cents <= 0
+            //    是「无需写入」早退（返回 true，**不执行任何 SQL**），行不会被建出来，
             //    那样 ② 与 ① 其实是同一条路径（都走 rs.next()==false），证明力为零。
-            //    这里显式 INSERT 一行 total_coins_earned = 0，让「查询成功且值为 0」
+            //    这里显式 INSERT 一行 total_coins_earned_cents = 0，让「查询成功且值为 0」
             //    走 rs.next()==true 的分支。
             //    注意必须持 getConnectionLock()：DatabaseManager 的调用约定是
             //    「取连接与语句执行整体在同锁内」（见 getConnection() 的 E-04 javadoc），
             //    锁外裸用连接在并发重连时会把 Statement 打在已关闭的旧连接上。
             synchronized (db.getConnectionLock()) {
                 try (java.sql.PreparedStatement stmt = db.getConnection().prepareStatement(
-                        "INSERT INTO " + PREFIX + "player_data (uuid, total_coins_earned, updated_at)"
+                        "INSERT INTO " + PREFIX + "player_data (uuid, total_coins_earned_cents, updated_at)"
                                 + " VALUES (?, 0, ?)")) {
                     stmt.setString(1, PLAYER.toString());
                     stmt.setLong(2, System.currentTimeMillis());
                     stmt.executeUpdate();
                 } catch (java.sql.SQLException e) {
-                    fail("夹具失败：无法插入 total_coins_earned = 0 的行：" + e.getMessage());
+                    fail("夹具失败：无法插入 total_coins_earned_cents = 0 的行：" + e.getMessage());
                 }
             }
-            long confirmedZero = db.getCoinsEarned(PLAYER);
+            long confirmedZero = db.getCoinsEarnedCents(PLAYER);
             assertEquals(0L, confirmedZero, "确认的 0 必须是 0（本轮走的是 rs.next()==true）");
 
             // ③ 读失败：关库后 getConnection() 返回 EH-01 的 UNAVAILABLE 代理，
             //    其 prepareStatement 抛真实 SQLException → catch → return 0L。
             db.shutdown();
-            long readFailed = db.getCoinsEarned(PLAYER);
+            long readFailed = db.getCoinsEarnedCents(PLAYER);
 
             assertEquals(0L, readFailed,
-                    "关库后 getCoinsEarned 必须仍返回 0 —— 这就是缺陷：失败被折叠成 0。"
+                    "关库后 getCoinsEarnedCents 必须仍返回 0 —— 这就是缺陷：失败被折叠成 0。"
                             + "若这里变成了抛异常，说明 R22-D2 已被修掉，请同步更新本断言与报告。");
 
             assertTrue(noRow == confirmedZero && confirmedZero == readFailed,
-                    "R22-D2 的缺陷本体：三种不同语义在 getCoinsEarned 的返回值上不可区分"
+                    "R22-D2 的缺陷本体：三种不同语义在 getCoinsEarnedCents 的返回值上不可区分"
                             + "（无行=" + noRow + " / 确认的 0=" + confirmedZero
                             + " / 读失败=" + readFailed + "）。"
                             + "\n若三者已能区分，说明下游读面已加了三态版本 —— 请把本类改成"
@@ -205,9 +211,9 @@ class CoinsEarnedFailureDirectionTest {
             String src = stripComments(Files.readString(
                     Paths.get(DATA_MANAGER), StandardCharsets.UTF_8));
 
-            // 刻意<b>不</b>用 methodBody("public long getCoinsEarned(") 定位：
+            // 刻意<b>不</b>用 methodBody("public long getCoinsEarnedCents(") 定位：
             // 方案 B 落地后该方法退化成 one-liner，日志会随实现搬到
-            // getCoinsEarnedWithStatus 里，按方法体定位会使本条<b>假红</b>。
+            // getCoinsEarnedCentsWithStatus 里，按方法体定位会使本条<b>假红</b>。
             // 这里钉的是「这条日志语义还在」，与它在哪个方法内无关。
             // 注意日志文案是 "Failed to query coins for " + playerId —— 字符串里
             // "for" 后面<b>带一个空格</b>，故匹配时不给收尾引号，否则恒不命中（自证桩）。
@@ -276,7 +282,7 @@ class CoinsEarnedFailureDirectionTest {
                             + "unlocked.contains 短路在前，且全类无 unlocked.remove）。"
                             + "一旦有了按余额移除单条成就的路径，一次 DB 读失败就会被读成"
                             + "「未达标」并真的打掉玩家已解锁的成就 —— 那时定级必须上调，"
-                            + "getCoinsEarned 的三态化不再是「可选优化」而是必须项。");
+                            + "getCoinsEarnedCents 的三态化不再是「可选优化」而是必须项。");
         }
 
         /**
@@ -366,15 +372,15 @@ class CoinsEarnedFailureDirectionTest {
             String src = stripCommentsAndLiterals(Files.readString(
                     Paths.get(ACHIEVEMENT_MANAGER), StandardCharsets.UTF_8));
 
-            int idx = src.indexOf("getCoinsEarned(playerId)");
+            int idx = src.indexOf("getCoinsEarnedCents(playerId)");
             if (idx < 0) {
-                fail("AchievementManager 里找不到 getCoinsEarned(playerId) —— 判定点被搬走了，"
+                fail("AchievementManager 里找不到 getCoinsEarnedCents(playerId) —— 判定点被搬走了，"
                         + "请同步本 lint 与 R22-D2 报告里的行号引用");
             }
             // 取判定点之后的一小段（COINS_500 / COINS_5000 两行 + 余量）
             String after = src.substring(idx, Math.min(src.length(), idx + 400));
             assertTrue(after.contains("COINS_500"),
-                    "getCoinsEarned 之后 400 字内看不到 COINS_500 —— 判定结构变了，请核对");
+                    "getCoinsEarnedCents 之后 400 字内看不到 COINS_500 —— 判定结构变了，请核对");
 
             assertFalse(Pattern.compile("else\\s*\\{[^}]{0,200}(remove|delete|revoke)",
                             Pattern.CASE_INSENSITIVE).matcher(after).find(),

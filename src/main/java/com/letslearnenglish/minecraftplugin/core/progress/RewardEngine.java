@@ -235,12 +235,11 @@ public class RewardEngine {
      * @param date          判据使用的自然日（补偿时要用<b>同一个</b>日期，否则跨午夜会把
      *                      退款打到另一行 —— 预占与补偿相隔几微秒，但时钟确实会翻页）
      * @param grantedCents  实际放行的"分"（用于预占/补偿记账；{@code <= 0} = 一分不放）
-     * @param paid          实际入账金额（金币）。<b>单进程路径上<b>不是</b>
-     *                      {@code grantedCents / 100.0} 的等价物</b>：改动前
-     *                      {@code money.daily-cap <= 0} 时原样返回配置里的 double，
-     *                      亚分精度就直接进了 Vault。这里保留原值，否则"不限额度"这条
-     *                      最常用的路径会静默多一次四舍五入（{@link CappedPayout} 的
-     *                      javadoc 正好记着这类"面值 vs 实发"的坑）
+     * @param paid          实际入账金额（金币）。<b>D6 修复后统一为 {@code grantedCents / 100.0}</b>
+     *                      —— 发币一律分粒度：判据放行多少分，Vault 就实付多少分，流水也记
+     *                      多少分（实发 == 流水）。历史注释里「unlimited 路径保留配置原值、
+     *                      可能含亚分精度」的行为已随 D6 一并收口（该变化已登记 CHANGELOG，
+     *                      亚分配置金额的实付与旧版差 &lt; 0.01 元）。
      * @param earnedCents   本次放行<b>之前</b>的今日已用；{@code < 0} = 不可知（仅
      *                      {@link #unlimited} 用，那条路必定全额放行、不会渲染文案）
      * @param reservedInDb  true = {@code grantedCents} 已在 {@code daily_coin_counters} 里预占
@@ -253,9 +252,10 @@ public class RewardEngine {
             return new DailyCapHold(date, 0L, 0.0, 0L, false);
         }
 
-        /** {@code money.daily-cap <= 0}（不限额度）：原样放行，不预占、不落库。 */
+        /** {@code money.daily-cap <= 0}（不限额度）：按分全额放行，不预占、不落库。 */
         static DailyCapHold unlimited(LocalDate date, double requested) {
-            return new DailyCapHold(date, Math.round(requested * 100.0), requested, -1L, false);
+            long grantedCents = Math.round(requested * 100.0);
+            return new DailyCapHold(date, grantedCents, grantedCents / 100.0, -1L, false);
         }
 
         /** 纯内存判据（单进程 SQLite 路径，行为与改动前逐字节一致）。 */
@@ -346,7 +346,10 @@ public class RewardEngine {
             return 0;
         }
         // R11：流水写失败只记日志并继续（钱已到账；见 recordCoinLedger 的失败方向说明）。
-        recordCoinLedger(player, player.getUniqueId(), pay, true);
+        // D6 修复：流水记「判据放行的同一分值」——paid 恒等于 grantedCents / 100.0
+        // （四个 DailyCapHold 工厂都如此构造），Vault 实付的就是这份分值换回的金额，
+        // 直接透传 grantedCents 即实发 == 流水，亚币奖励从此不再从 lifetime 流水里消失。
+        recordCoinLedger(player, player.getUniqueId(), hold.grantedCents(), true);
         if (hold.reservedInDb()) {
             // 库侧预占已经把这笔写进 daily_coin_counters 了。再调 addTodayCoinsEarned
             // 会二次落库（当日额度凭空翻倍 → 日限提前收紧）——故这里只同步内存展示值。
@@ -997,13 +1000,13 @@ public class RewardEngine {
     }
 
     /**
-     * R11：金币流水落库 + <b>失败可见</b>（{@code recordCoinsEarned} / {@code recordCoinsSpent}
+     * R11：金币流水落库 + <b>失败可见</b>（{@code recordCoinsEarnedCents} / {@code recordCoinsSpentCents}
      * 的消费侧）。
      *
      * <p><b>失败方向是「统计偏少」，不是「玩家少拿钱」</b>：本类六个调用点全部在
      * {@code EconomyResponse.transactionSuccess()} 之后 —— Vault 的钱已经到账，这里写的是
-     * {@code player_data.total_coins_earned} / {@code total_coins_spent} 的 lifetime 累计，
-     * 供成就（COINS_500 / COINS_5000）、PlaceholderAPI、广场分数、统计服务读取。
+     * {@code player_data.total_coins_earned_cents} / {@code total_coins_spent_cents} 的
+     * lifetime 累计，供成就（COINS_500 / COINS_5000）、PlaceholderAPI、广场分数、统计服务读取。
      * 写失败既不会把钱收回，也不会重发，只是流水少一笔。
      *
      * <p><b>因此刻意不改本类任何方法的对外返回口径</b>：{@code depositCappedReward} 的返回值
@@ -1015,6 +1018,11 @@ public class RewardEngine {
      * <p><b>也不做补偿重放</b>：{@code adjustCoins} 是 {@code col = col + excluded.col} 的
      * <b>增量</b> UPSERT 且无幂等键，重放一单会在流水里多加一笔（成就可能提前解锁）。
      *
+     * <p><b>单位：分</b>（D6 修复）。调用方把「Vault 实付的同一分值」传进来——
+     * {@code payCappedReward} 传 {@code hold.grantedCents()}，复习罚款传
+     * {@code Math.round(penaltyAmount * 100.0)}——保证 Vault 实发与 lifetime 流水共用
+     * 同一分值，亚币奖励不再从流水里消失。
+     *
      * <p>异常口径：{@code false}（SQL 失败，data 层已打过带堆栈的 WARNING）只补一条可定位到
      * 玩家与方向的语义日志，不重复打印堆栈；{@code RuntimeException}（连接层运行期异常 /
      * DI 未就绪）带 throwable。两条路径都<b>不冒泡</b> —— 钱已经发出去了，写流水失败不该
@@ -1022,20 +1030,20 @@ public class RewardEngine {
      *
      * @param player   玩家（仅用于日志；可为 null）
      * @param playerId 玩家 UUID
-     * @param amount   金额（元）
-     * @param earned   {@code true} = 记到 {@code total_coins_earned}；{@code false} = {@code total_coins_spent}
+     * @param cents    金额（<b>分</b>，1 元 = 100 分；与 Vault 实付同源）
+     * @param earned   {@code true} = 记到 {@code total_coins_earned_cents}；{@code false} = {@code total_coins_spent_cents}
      */
-    private void recordCoinLedger(Player player, UUID playerId, double amount, boolean earned) {
+    private void recordCoinLedger(Player player, UUID playerId, long cents, boolean earned) {
         Logger logger = loggerOrNull();
         try {
             boolean recorded = earned
-                    ? plugin.getDatabaseManager().recordCoinsEarned(playerId, amount)
-                    : plugin.getDatabaseManager().recordCoinsSpent(playerId, amount);
+                    ? plugin.getDatabaseManager().recordCoinsEarnedCents(playerId, cents)
+                    : plugin.getDatabaseManager().recordCoinsSpentCents(playerId, cents);
             if (!recorded) {
-                logCoinLedgerFailure(logger, player, playerId, amount, earned, null);
+                logCoinLedgerFailure(logger, player, playerId, cents, earned, null);
             }
         } catch (RuntimeException e) {
-            logCoinLedgerFailure(logger, player, playerId, amount, earned, e);
+            logCoinLedgerFailure(logger, player, playerId, cents, earned, e);
         }
     }
 
@@ -1058,7 +1066,7 @@ public class RewardEngine {
     }
 
     /** 流水写失败的日志。{@code logger} 为 null 时静默跳过 —— 可观测性不该否决主逻辑。 */
-    private void logCoinLedgerFailure(Logger logger, Player player, UUID playerId, double amount,
+    private void logCoinLedgerFailure(Logger logger, Player player, UUID playerId, long cents,
                                       boolean earned, Throwable error) {
         if (logger == null) {
             return;
@@ -1073,7 +1081,7 @@ public class RewardEngine {
             name = String.valueOf(playerId);
         }
         String message = "Failed to record coin " + (earned ? "earned" : "spent")
-                + " ledger for " + name + " (" + amount + ") — money was already"
+                + " ledger for " + name + " (" + cents + " cents) — money was already"
                 + " transferred via Vault, so this is an under-reported lifetime stat,"
                 + " not a lost payout";
         if (error != null) {
@@ -1498,7 +1506,7 @@ public class RewardEngine {
      * （{@code todayCoinsCache}），玩家可借此刷爆 cap。改走此门面后：
      * <ol>
      *   <li>经 {@link #clampToDailyCap} 过 {@code money.daily-cap}（超限部分不发并提示玩家）；</li>
-     *   <li>成功后 {@code recordCoinsEarned}（lifetime 统计）+ {@link #addTodayCoinsEarned}
+     *   <li>成功后 {@code recordCoinsEarnedCents}（lifetime 统计）+ {@link #addTodayCoinsEarned}
      *       （今日记账，使后续答题发币也看得到这笔已发额）。</li>
      * </ol>
      *
@@ -1686,7 +1694,11 @@ public class RewardEngine {
 
         if (withdrawSucceeded(eco, player, penaltyAmount, "withdraw penalty money")) {
             // R11：SPENT 方向的流水写失败同上（钱已扣走，只影响统计与成就口径）。
-            recordCoinLedger(player, player.getUniqueId(), penaltyAmount, false);
+            // D6 修复：在调用点一次性取整为分，withdrawPlayer 与 recordCoinLedgerCents
+            // 共用同一个分值变量——实扣与流水同源，不再有「Vault 扣 5.00、流水记 5」
+            // 之外的舍入分歧（亚分罚款配置下两者恒一致到分）。
+            long penaltyCents = Math.round(penaltyAmount * 100.0);
+            recordCoinLedger(player, player.getUniqueId(), penaltyCents, false);
             String msg = plugin.getMessageUtil().getPlayerMessage(player,
                     "progress.money-review-penalty",
                     "amount", eco.format(penaltyAmount));

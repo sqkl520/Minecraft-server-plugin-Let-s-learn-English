@@ -6,13 +6,19 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Field;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -114,6 +120,11 @@ class PapiRawPlaceholderTest {
     private Locale previousDefaultLocale;
     private LLEPapiExpansion expansion;
 
+    /** E 组（PAPI 三态化）用的 JDBC 链桩：longest_streak 直查列走真实仓储。 */
+    private Connection connection;
+    private PreparedStatement statement;
+    private ResultSet resultSet;
+
     @BeforeEach
     void setUp() throws Exception {
         previousDefaultLocale = Locale.getDefault();
@@ -175,11 +186,17 @@ class PapiRawPlaceholderTest {
         when(store.getPlayerStats(any(UUID.class))).thenReturn(stats);
 
         // 成就解锁数：3（与 stats 一样是基准夹具，个别用例会自己覆盖）。
-        when(achievements.getUnlockedCount(TARGET_ID)).thenReturn(3);
+        // PAPI 三态化：桩换三态 IfKnown —— 不换的话 mock 默认返回 null → 空串，
+        // A3/C1 等断言会因「桩遗漏」而红（自检信号，别把期望改成空串来迁就）。
+        when(achievements.getUnlockedCountIfKnown(TARGET_ID)).thenReturn(3);
 
         offlineTarget = offlinePlayer(TARGET_ID);
         target = onlinePlayer(TARGET_ID);
         viewer = onlinePlayer(VIEWER_ID);
+
+        connection = mock(Connection.class);
+        statement = mock(PreparedStatement.class);
+        resultSet = mock(ResultSet.class);
 
         expansion = new LLEPapiExpansion(plugin);
     }
@@ -277,7 +294,8 @@ class PapiRawPlaceholderTest {
     @Test
     @DisplayName("A3：achievements_raw 是能 Integer.parseInt 的纯整数，且与 achievements 的分子一致")
     void achievementsRawIsParseableAndMatchesNumerator() {
-        when(achievements.getUnlockedCount(TARGET_ID)).thenReturn(3);
+        // PAPI 三态化：桩换三态 IfKnown。
+        when(achievements.getUnlockedCountIfKnown(TARGET_ID)).thenReturn(3);
 
         String raw = plain("achievements_raw");
         assertNotNull(raw, "achievements_raw 是已知占位符 → 不该返回 null");
@@ -883,5 +901,221 @@ class PapiRawPlaceholderTest {
         } catch (ReflectiveOperationException e) {
             throw new AssertionError("清不掉外层缓存（cache 被改名了？请同步本用例）", e);
         }
+    }
+
+    // ================================================ E. PAPI 三态化（本批缺陷修复）
+
+    /** 装上 JDBC 链桩（longest_streak 直查列会走 PlayerDirectoryRepository）。 */
+    private void installJdbcChain() throws SQLException {
+        when(db.getConnectionLock()).thenReturn(new Object());
+        when(db.getConnection()).thenReturn(connection);
+        when(connection.prepareStatement(anyString())).thenReturn(statement);
+        when(statement.executeQuery()).thenReturn(resultSet);
+    }
+
+    /**
+     * 反射读外层 {@code cache} 里该 params 条目的 {@code expiresAt}（null = 未缓存）。
+     *
+     * <p>负缓存 TTL 三档（0/15s/30s）在公开 API 上不可观测 —— 空串与数字在返回值上
+     * 都是字符串，唯一能分辨「失败结果被冻多久」的就是条目的过期时刻。字段改名
+     * 立即报「请同步本用例」。
+     */
+    private Long outerCacheExpiresAt(String params) {
+        try {
+            Field f = LLEPapiExpansion.class.getDeclaredField("cache");
+            f.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<String, ?> map = (Map<String, ?>) f.get(expansion);
+            for (Map.Entry<String, ?> e : map.entrySet()) {
+                if (e.getKey().contains("|" + params + "|")) {
+                    Field ex = e.getValue().getClass().getDeclaredField("expiresAt");
+                    ex.setAccessible(true);
+                    return (Long) ex.get(e.getValue());
+                }
+            }
+            return null;
+        } catch (ReflectiveOperationException ex) {
+            throw new AssertionError("读不到外层 cache 条目（字段被改名了？请同步本用例）", ex);
+        }
+    }
+
+    @Test
+    @DisplayName("E1：streak 读失败 → 空串 + 外层负缓存条目（15s 窗口内不重发数据源读）")
+    void streakReadFailedYieldsEmptyWithNegativeCache() throws SQLException {
+        installJdbcChain();
+        when(db.loadCheckInData(TARGET_ID))
+                .thenReturn(new DatabaseManager.CheckInLoad(null, true));
+
+        assertEquals("", plain("streak"),
+                "读失败必须发空串（未知）—— 折成 \"0\" 是在计分板上发布编造的连击数");
+
+        // 负缓存三证：① 空串确实进了外层缓存；② 剩余 TTL 落在 (10s, 15s] 区间
+        //（下界不可省：写 30s 确认值档的实现也会满足「条目存在」，只有区间能钉住档位）；
+        // ③ 窗口内二次解析不再重发 loadCheckInData。
+        Long expiresAt = outerCacheExpiresAt("streak");
+        assertNotNull(expiresAt, "同步 DB 读键的失败空串必须落负缓存条目");
+        long ttl = expiresAt - System.currentTimeMillis();
+        assertTrue(ttl > 10_000L && ttl <= 15_000L,
+                "负缓存 TTL 必须是 15s 档（区间 (10s,15s]），实际剩余 " + ttl + "ms。"
+                        + "落 30s 档说明失败被当成了确认值；没有条目说明负缓存缺失，"
+                        + "故障期每次计分板刷新都会重发一次签到表 SELECT + 一条 WARNING");
+        assertEquals("", plain("streak"), "窗口内二次解析仍应命中负缓存空串");
+        verify(db, times(1)).loadCheckInData(TARGET_ID);
+    }
+
+    @Test
+    @DisplayName("E2：streak 已确认 0（签到表无行）→ \"0\" + 外层 30s 确认值档")
+    void streakConfirmedZeroCacheTier() throws SQLException {
+        installJdbcChain();
+        when(db.loadCheckInData(TARGET_ID))
+                .thenReturn(new DatabaseManager.CheckInLoad(null, false));
+
+        assertEquals("0", plain("streak"),
+                "无行 = 已确认 0（结论），必须显示 \"0\" —— 与「读失败空串」是两件事");
+
+        // 确认值档必须落 (15s, 30s] 区间 —— 镜像 D3 的双向区间纪律：只写上界的话，
+        // 「失败也走 30s」的实现会全绿（负缓存与确认值两档混掉）。
+        Long expiresAt = outerCacheExpiresAt("streak");
+        assertNotNull(expiresAt, "确认值必须进外层缓存");
+        long ttl = expiresAt - System.currentTimeMillis();
+        assertTrue(ttl > 15_000L && ttl <= 30_000L,
+                "已确认值的 TTL 必须是 30s 档（区间 (15s,30s]），实际剩余 " + ttl + "ms。"
+                        + "落在 15s 档说明负缓存档与确认值档被混成了同一档 —— "
+                        + "签到表无行玩家的读取量会翻倍，而所有断言仍绿");
+    }
+
+    @Test
+    @DisplayName("E3：longest_streak JDBC 读失败（SQLException）→ 空串 + 负缓存条目")
+    void longestStreakReadFailureYieldsEmptyWithNegativeCache() throws SQLException {
+        installJdbcChain();
+        // 让仓储真的走到 catch SQLException → return null（三态「未知」）。
+        try {
+            when(statement.executeQuery()).thenThrow(new SQLException("db exploded"));
+        } catch (SQLException e) {
+            throw new AssertionError("桩 SQLException 失败（Mockito thenThrow 声明异常）", e);
+        }
+
+        assertEquals("", plain("longest_streak"),
+                "读失败必须发空串 —— 旧两态版在这里静默返回 0，正是本批要消灭的假数");
+        verify(db, times(1)).getConnection();
+
+        Long expiresAt = outerCacheExpiresAt("longest_streak");
+        assertNotNull(expiresAt, "同步 DB 读键的失败空串必须落负缓存条目");
+        long ttl = expiresAt - System.currentTimeMillis();
+        assertTrue(ttl > 10_000L && ttl <= 15_000L,
+                "负缓存 TTL 必须是 15s 档，实际剩余 " + ttl + "ms");
+    }
+
+    @Test
+    @DisplayName("E4：achievements 读失败 → achievements 与 achievements_raw 同发空串（同源同值）")
+    void achievementsUnknownBothKeysEmptySameSource() {
+        // mock 默认返回 null = IfKnown 的「未知」→ 两键都必须空串。
+        // 绝不允许「计数空串、raw 是 0」这种自相矛盾（A3 的分子一致契约的失败方向）。
+        when(achievements.getUnlockedCountIfKnown(TARGET_ID)).thenReturn(null);
+        assertEquals("", plain("achievements"));
+        assertEquals("", plain("achievements_raw"));
+    }
+
+    @Test
+    @DisplayName("E5：achievements 已确认 0 → \"0/22\" 与 \"0\"（raw 可 Integer.parseInt）")
+    void achievementsConfirmedZero() {
+        when(achievements.getUnlockedCountIfKnown(TARGET_ID)).thenReturn(0);
+        String signed = plain("achievements");
+        assertEquals("0/" + Achievement.values().length, signed,
+                "已确认的 0 是结论，必须照常渲染 —— 空串会让零成就玩家缺行");
+        String raw = plain("achievements_raw");
+        assertEquals(0, Integer.parseInt(raw),
+                "raw 必须仍是能被第三方 parse 的纯整数（确认 0 ≠ 未知空串）");
+    }
+
+    @Test
+    @DisplayName("E6：动态成就位读失败 → 空串（不是假 ✗）")
+    void dynamicSlotUnknownYieldsEmpty() {
+        // mock 默认 null = hasAchievementIfKnown 的「未知」→ 空串。
+        // 旧实现把读失败折成 false → ✗，一条编造的「未解锁」结论。
+        when(achievements.hasAchievementIfKnown(eq(TARGET_ID), any(Achievement.class)))
+                .thenReturn(null);
+        assertEquals("", plain("achievement_first_word"),
+                "读失败必须发空串 —— ✗ 是「已确认未解锁」，把「不知道」渲染成它就是编造事实");
+    }
+
+    @Test
+    @DisplayName("E7：PlayerStats 空壳（isStatsUnloaded）→ 七键全空串")
+    void playerStatsUnloadedAllSevenKeysEmpty() {
+        when(store.isStatsUnloaded(TARGET_ID)).thenReturn(true);
+        for (String params : List.of("score", "words", "accuracy", "accuracy_raw",
+                "sessions", "correct", "incorrect")) {
+            assertEquals("", plain(params),
+                    "%lle_" + params + "% 在统计读失败（空壳四字段全 0）时必须发空串 —— "
+                            + "把「不知道」发布成 0/0.0% 是本批要消灭的假数");
+        }
+    }
+
+    @Test
+    @DisplayName("E8：PlayerStats 判定顺序不变式 —— getPlayerStats 必须先于 isStatsUnloaded")
+    void playerStatsOrderInvariant() {
+        when(store.isStatsUnloaded(TARGET_ID)).thenReturn(false);
+        plain("score");
+        // 顺序镜像 DataExporter 既有范式：cache miss 的 loadPlayerData 在 getPlayerStats
+        // 里落失败标记，先读 isStatsUnloaded 会漏判 —— 顺序反了空壳就发布成真值。
+        org.mockito.InOrder inOrder = org.mockito.Mockito.inOrder(store);
+        inOrder.verify(store).getPlayerStats(TARGET_ID);
+        inOrder.verify(store).isStatsUnloaded(TARGET_ID);
+    }
+
+    @Test
+    @DisplayName("E9：outerCacheTtlMillis 四档直测（package-private，不走占位符解析）")
+    void outerCacheTtlMillisFourTiers() {
+        // ① coins_earned → 0（R-16：不入外层缓存，无论值是什么）。
+        assertEquals(0L, LLEPapiExpansion.outerCacheTtlMillis("coins_earned", ""),
+                "coins_earned 空串不入外层缓存（暂态空串冻 30s 是 B9 要防的形状）");
+        assertEquals(0L, LLEPapiExpansion.outerCacheTtlMillis("coins_earned", "42"));
+
+        // ② 异步键（rank / duel_wins / review_due）空串 → 0；非空 → 30s（现状语义，
+        //    D1-D4f 锚点不动；异步键的失败退避已在各自内层缓存里）。
+        assertEquals(0L, LLEPapiExpansion.outerCacheTtlMillis("rank", ""));
+        assertEquals(0L, LLEPapiExpansion.outerCacheTtlMillis("duel_wins", ""));
+        assertEquals(0L, LLEPapiExpansion.outerCacheTtlMillis("review_due", ""));
+        assertEquals(30_000L, LLEPapiExpansion.outerCacheTtlMillis("rank", "#5"));
+        assertEquals(30_000L, LLEPapiExpansion.outerCacheTtlMillis("duel_wins", "0"));
+        assertEquals(30_000L, LLEPapiExpansion.outerCacheTtlMillis("review_due", "0"));
+
+        // ③ 同步 DB 读键空串 → 15s 负缓存；非空 → 30s。
+        assertEquals(15_000L, LLEPapiExpansion.outerCacheTtlMillis("streak", ""));
+        assertEquals(15_000L, LLEPapiExpansion.outerCacheTtlMillis("longest_streak", ""));
+        assertEquals(15_000L, LLEPapiExpansion.outerCacheTtlMillis("achievements", ""));
+        assertEquals(15_000L, LLEPapiExpansion.outerCacheTtlMillis("achievements_raw", ""));
+        assertEquals(15_000L, LLEPapiExpansion.outerCacheTtlMillis("achievement_first_word", ""));
+        assertEquals(30_000L, LLEPapiExpansion.outerCacheTtlMillis("streak", "5"));
+        assertEquals(30_000L, LLEPapiExpansion.outerCacheTtlMillis("achievements", "3/22"));
+
+        // ④ PlayerStats 七键空串 → 0（纯内存判定，重解析零 IO，负缓存无收益）；
+        //    非空 → 30s。
+        assertEquals(0L, LLEPapiExpansion.outerCacheTtlMillis("score", ""));
+        assertEquals(0L, LLEPapiExpansion.outerCacheTtlMillis("accuracy_raw", ""));
+        assertEquals(30_000L, LLEPapiExpansion.outerCacheTtlMillis("score", "100"));
+    }
+
+    @Test
+    @DisplayName("E10：隐私门先于取数 —— 隐身门挡在读失败取数之前，不得先发空串")
+    void privacyGatePrecedesUnknown() throws SQLException {
+        installJdbcChain();
+        // 门禁 1（showInSquare=false 非本人）：streak 刻意不在 RESULTS_GATED（C3 反向锚点，
+        // 它是活跃度不是成绩），但隐身门照样拦。读失败桩全程就位：若有人把「取数」挪到
+        // 门禁之前，失败的空串会先被算出来并（经负缓存）固化，隐私文案就被绕过了 ——
+        // 本用例是唯一能钉住「门禁被移到取数之后」类变异的形状（既有 C1 桩全是成功读）。
+        profileSettings.setShowInSquare(false);
+        when(db.loadCheckInData(TARGET_ID))
+                .thenReturn(new DatabaseManager.CheckInLoad(null, true));
+        assertEquals(PRIVATE, other("streak"),
+                "门禁 1 必须先于取数：目标隐身时，他人连「读失败空串」都不该拿到，只能拿隐私文案");
+
+        // 反向锚点：showResults=false 对 streak 不生效（streak 是活跃度，C3 同口径）——
+        // 证明上面的 PRIVATE 确实来自门禁 1，而不是误把 streak 塞进了成绩门。
+        profileSettings.setShowInSquare(true);
+        profileSettings.setShowResults(false);
+        clearOuterCache();
+        assertEquals("", other("streak"),
+                "showResults=false 不得拦 streak（活跃度门禁只走隐身门）—— 读失败照发空串");
     }
 }

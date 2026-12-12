@@ -4,6 +4,7 @@ import com.letslearnenglish.minecraftplugin.LetsLearnEnglish;
 import com.letslearnenglish.minecraftplugin.config.ConfigManager;
 import com.letslearnenglish.minecraftplugin.core.DailyChallengeManager;
 import com.letslearnenglish.minecraftplugin.core.GuiNavigationManager;
+import com.letslearnenglish.minecraftplugin.core.achievement.AchievementManager;
 import com.letslearnenglish.minecraftplugin.core.ai.AIChatManager;
 import com.letslearnenglish.minecraftplugin.core.duel.DuelManager;
 import com.letslearnenglish.minecraftplugin.core.manager.CheckInManager;
@@ -66,6 +67,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -2334,6 +2336,92 @@ class LearnCommandParsingTest {
                         dbCall + " 出现在 runTaskAsynchronously <b>之前</b>喵 —— 主线程同步查库。"
                                 + "远程 MySQL 抖动时全服卡死，而功能表现完全正常。");
             }
+        }
+    }
+
+    // ==================================================================
+    //  组 12 —— /le stats 纯文本战绩的成就三态收口（PAPI 三态化）
+    // ==================================================================
+
+    @Nested
+    @DisplayName("组 12 —— /le stats 成就读失败整条拒绝（KEY_LOAD_FAILED）")
+    class StatsTextAchievementTriState {
+
+        /** 铺「目标 Bob 在线 + stats 正常 + 隐私全开」的公共前置。 */
+        private AchievementManager stubHappyPath() {
+            Player bob = mock(Player.class);
+            when(bob.getName()).thenReturn("Bob");
+            when(bob.getUniqueId()).thenReturn(BOB_ID);
+            // handleTextStatsCommand 主线程段走 Bukkit.getPlayerExact（静态 mock 的
+            // 未桩方法返回 null → 走离线名册 SELECT）—— 这里必须桩上，让目标在线。
+            bukkit.when(() -> Bukkit.getPlayerExact("Bob")).thenReturn(bob);
+            lenient().when(playerDataStore.loadProfileSettingsForDisplay(BOB_ID))
+                    .thenReturn(new PlayerDataStore.ProfileSettings());
+            lenient().when(playerDataStore.getPlayerStats(BOB_ID))
+                    .thenReturn(new PlayerDataStore.PlayerStats());
+            lenient().when(playerDataStore.isStatsUnloaded(BOB_ID)).thenReturn(false);
+            AchievementManager am = mock(AchievementManager.class);
+            when(plugin.getAchievementManager()).thenReturn(am);
+            return am;
+        }
+
+        @Test
+        @DisplayName("成就 IfKnown null（读失败）→ 整条拒绝：KEY_LOAD_FAILED，无战绩行")
+        void statsAchievementUnknownRejectsWholeCommand() {
+            AchievementManager am = stubHappyPath();
+            // null = 读失败/缓存未加载 —— 镜像上方 stats 守卫的整条拒绝形状；
+            // 零新 i18n 键，复用 command.stats-text.load-failed。
+            when(am.getUnlockedCountIfKnown(BOB_ID)).thenReturn(null);
+
+            assertTrue(run("stats", "Bob"));
+
+            assertSaid("command.stats-text.load-failed");
+            assertNeverSaid("command.stats-text.header");
+        }
+
+        @Test
+        @DisplayName("成就 IfKnown 确认值（含 0）→ 战绩照常渲染（收口不砍正向路径）")
+        void statsAchievementKnownValueRendersNormally() {
+            AchievementManager am = stubHappyPath();
+            when(am.getUnlockedCountIfKnown(BOB_ID)).thenReturn(3);
+
+            // 成品行走的是 StatsTextFormatter.render → addLine（模板先取、占位符在
+            // formatter 内部替换、成品行直接 sendMessage）——占位符**从不经过**
+            // MessageUtil 的 varargs，所以 placeholder(key, name) 对这条链路恒 null。
+            // 可观测断言只能这样做：让 getPlayerMessage 按本用例的模板表返回
+            // （本类 setUp 把它 mock 成「记 key + 返回 MSG:key」，本用例改桩成
+            // 「记 key + 从模板表渲染」，与生产 MessageUtil 的行为对齐），再捕获
+            // sendMessage 的成品行文本。
+            java.util.Map<String, String> templates = new java.util.HashMap<>();
+            templates.put(StatsTextFormatter.KEY_HEADER, "===== {player} 的学习战绩 =====");
+            templates.put(StatsTextFormatter.KEY_ACHIEVEMENTS, "已解锁成就: {unlocked}/{total}");
+            List<String> sent = new ArrayList<>();
+            doAnswer(invocation -> {
+                Object arg = invocation.getArgument(0);
+                if (arg instanceof String s) {
+                    sent.add(s);
+                }
+                return null;
+            }).when(player).sendMessage(anyString());
+            lenient().when(messageUtil.getPlayerMessage(any(Player.class), anyString(), any(String[].class)))
+                    .thenAnswer(invocation -> {
+                        String key = invocation.getArgument(1);
+                        keysSent.add(key);
+                        placeholdersByKey.put(key, placeholdersFrom(invocation.getRawArguments(), 2));
+                        String template = templates.getOrDefault(key, "MSG:" + key);
+                        String[] ph = placeholdersFrom(invocation.getRawArguments(), 2);
+                        for (int i = 0; i + 1 < ph.length; i += 2) {
+                            template = template.replace("{" + ph[i] + "}", ph[i + 1]);
+                        }
+                        return template;
+                    });
+
+            assertTrue(run("stats", "Bob"));
+
+            assertNeverSaid("command.stats-text.load-failed");
+            assertSaid("command.stats-text.header");
+            assertTrue(sent.stream().anyMatch(l -> l.contains("已解锁成就: 3/")),
+                    "确认值必须逐字渲染进成品行 —— 三态化不得把正常路径也变成拒绝；实际成品行：" + sent);
         }
     }
 

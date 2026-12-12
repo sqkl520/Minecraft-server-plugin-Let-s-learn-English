@@ -178,10 +178,15 @@ class AchievementManagerLogicTest {
         }
     }
 
-    private void insertCoins(long amount) throws Exception {
-        exec("INSERT INTO " + PREFIX + "player_data (uuid, total_coins_earned, updated_at) VALUES ('"
-                + player + "', " + amount + ", 0) "
-                + "ON CONFLICT(uuid) DO UPDATE SET total_coins_earned = " + amount);
+    /**
+     * 直插 cents 列（D6 修复：金币流水以分存储，读侧 getCoinsEarnedCents 读的是
+     * {@code total_coins_earned_cents}）。参数仍是元语义的调用点数值（499 → 49900 分）
+     * 由调用方完成换算——本夹具按调用者给的值原样落分列。
+     */
+    private void insertCoins(long cents) throws Exception {
+        exec("INSERT INTO " + PREFIX + "player_data (uuid, total_coins_earned_cents, updated_at) VALUES ('"
+                + player + "', " + cents + ", 0) "
+                + "ON CONFLICT(uuid) DO UPDATE SET total_coins_earned_cents = " + cents);
     }
 
     private void insertSessionDay(LocalDate date, int reviewWords) throws Exception {
@@ -402,24 +407,41 @@ class AchievementManagerLogicTest {
         }
 
         @Test
-        @DisplayName("B7：COINS_500 —— 499 不解锁，500 解锁（前置：答题 ≥50）")
+        @DisplayName("B7：COINS_500 —— 49900 分不解锁，50000 分解锁（前置：答题 ≥50；分界精确到分）")
         void coins500Boundary() throws Exception {
             stubStats(50, 0, 5);
-            insertCoins(499);
+            insertCoins(49_900L);
             manager.checkSessionAchievements(player, 1, 0, 1, "normal");
-            assertFalse(manager.hasAchievement(player, Achievement.COINS_500), "499 金币不得解锁");
+            assertFalse(manager.hasAchievement(player, Achievement.COINS_500),
+                    "499.00 元 = 49900 分不得解锁 —— D6 后分界精确到分，49999 分都不行");
 
-            insertCoins(500);
+            insertCoins(50_000L);
             manager.checkSessionAchievements(player, 1, 0, 1, "normal");
             assertTrue(manager.hasAchievement(player, Achievement.COINS_500),
-                    "500 金币必须解锁 —— 阈值是 >= 不是 >");
+                    "500 金币 = 50000 分必须解锁 —— 阈值是 >= 不是 >");
+        }
+
+        /** D6 分界精确到分的补强：距解锁只差 1 分（49999 分）不得解锁。 */
+        @Test
+        @DisplayName("B7b：COINS_500 —— 49999 分不解锁（分界钉到最末一分）")
+        void coins500BoundaryOffByOneCent() throws Exception {
+            stubStats(50, 0, 5);
+            insertCoins(49_999L);
+            manager.checkSessionAchievements(player, 1, 0, 1, "normal");
+            assertFalse(manager.hasAchievement(player, Achievement.COINS_500),
+                    "49999 分 = 499.99 元，差一分不得解锁 —— 若有人把判定改回元取整，"
+                            + "49999/100 整除=499 会侥幸不解锁，但 500 元整取整会误放行边界外的值");
+
+            insertCoins(50_000L);
+            manager.checkSessionAchievements(player, 1, 0, 1, "normal");
+            assertTrue(manager.hasAchievement(player, Achievement.COINS_500));
         }
 
         @Test
         @DisplayName("B8：COINS_500 的前置 —— 金币够但答题 <50 不解锁")
         void coins500PrerequisiteBlocks() throws Exception {
             stubStats(30, 19, 5);   // 共 49 题
-            insertCoins(600);
+            insertCoins(60_000L);
             manager.checkSessionAchievements(player, 1, 0, 1, "normal");
             assertFalse(manager.hasAchievement(player, Achievement.COINS_500),
                     "答题 49 < 50 → 前置不满足，金币再多也不解锁");
@@ -429,13 +451,13 @@ class AchievementManagerLogicTest {
         @DisplayName("B9：COINS_5000 —— 4999 不解锁，5000 解锁（前置：WORDS_100 已解锁）")
         void coins5000Boundary() throws Exception {
             stubStats(100, 0, 5);   // 让 WORDS_100 解锁（同时满足 COINS_500 前置）
-            insertCoins(4999);
+            insertCoins(499_900L);
             manager.checkSessionAchievements(player, 1, 0, 1, "normal");
             assertTrue(manager.hasAchievement(player, Achievement.WORDS_100), "前置 WORDS_100 应已解锁");
             assertFalse(manager.hasAchievement(player, Achievement.COINS_5000), "4999 不得解锁");
             assertTrue(manager.hasAchievement(player, Achievement.COINS_500), "4999 ≥ 500 应解锁 COINS_500");
 
-            insertCoins(5000);
+            insertCoins(500_000L);
             manager.checkSessionAchievements(player, 1, 0, 1, "normal");
             assertTrue(manager.hasAchievement(player, Achievement.COINS_5000),
                     "5000 金币必须解锁 —— 阈值是 >= 不是 >");
@@ -445,7 +467,7 @@ class AchievementManagerLogicTest {
         @DisplayName("B10：COINS_5000 的前置 —— 金币够但 WORDS_100 未解锁则不解锁")
         void coins5000PrerequisiteBlocks() throws Exception {
             stubStats(50, 0, 5);   // 答题 50 → COINS_500 前置满足；答对 50 <100 → WORDS_100 未解锁
-            insertCoins(6000);
+            insertCoins(600_000L);
             manager.checkSessionAchievements(player, 1, 0, 1, "normal");
             assertTrue(manager.hasAchievement(player, Achievement.COINS_500), "COINS_500 应解锁");
             assertFalse(manager.hasAchievement(player, Achievement.COINS_5000),
@@ -672,7 +694,7 @@ class AchievementManagerLogicTest {
         @DisplayName("C2：阈值全部爆表也不得放行一支「猜」出来的解锁")
         void readFailureDoesNotUnlockEvenWithPerfectStats() throws Exception {
             stubStats(1000, 0, 100);
-            insertCoins(100000);
+            insertCoins(10_000_000L);
             AchievementManager failing = failingManager();
 
             failing.checkSessionAchievements(player, 10, 0, 10, "normal");
@@ -683,19 +705,73 @@ class AchievementManagerLogicTest {
             assertTrue(failing.getUnlockedAchievements(player).isEmpty(),
                     "数据读不到时任何阈值都不该让成就在内存里冒出来");
         }
+
+        /**
+         * PAPI 三态化：IfKnown 双双返回 {@code null}（读失败/缓存未加载）。
+         *
+         * <p>用 {@link #failingManager()} 夹具（真实仓储 + 不可用连接替身）——
+         * 不自造「findUnlocked 返 null」的替身形状：那会绕过仓储真实的 null 路径，
+         * 替身照抄错误假设 = 假绿。发布面（PAPI）据此发空串而不是假 0 / 假 ✗。
+         */
+        @Test
+        @DisplayName("C3：IfKnown 读失败 → 计数与动态位双双返回 null（未知可区分）")
+        void ifKnownNullOnReadFailure() {
+            AchievementManager failing = failingManager();
+
+            assertNull(failing.getUnlockedCountIfKnown(player),
+                    "读失败必须返回 null（未知）—— 折成 0 就是把「读不到」发布成「确实 0 个」");
+            assertNull(failing.hasAchievementIfKnown(player, Achievement.FIRST_WORD),
+                    "读失败必须返回 null —— 折成 false 就是把「读不到」发布成「确实未解锁」");
+
+            // 对照：旧两态方法在同一状态下仍按视图层口径折叠（0 / false），两层契约并存不互踩。
+            assertEquals(0, failing.getUnlockedCount(player), "视图层口径不变（未知 → 0）");
+            assertFalse(failing.hasAchievement(player, Achievement.FIRST_WORD),
+                    "视图层口径不变（未知 → false）");
+        }
+
+        /**
+         * PAPI 三态化：已确认值的三态语义 —— 空库（真实 SQLite，0 行）→ {@code 0} /
+         * {@code false} 是<b>确认值</b>（非 null），与读失败 null 可区分。
+         */
+        @Test
+        @DisplayName("C4：IfKnown 确认值 —— 空库 0/false，3 项 3/true（与读失败 null 可区分）")
+        void ifKnownConfirmedZeroVsValue() throws Exception {
+            // 空库：0 行成就 → 确认值（非 null）。
+            assertEquals(Integer.valueOf(0), manager.getUnlockedCountIfKnown(player),
+                    "空库是已确认的 0（非 null）—— 与「读失败 null」在三态上必须可区分");
+            assertEquals(Boolean.FALSE, manager.hasAchievementIfKnown(player, Achievement.FIRST_WORD),
+                    "空库的未解锁是确认值 false（非 null）");
+
+            // 解锁 3 项后：确认值 3 / true。（WORDS_25 无前置，FIRST_WORD/STREAK_3
+            // 的前置均 default true；stubStats 供 checkSessionAchievements 内部读取。）
+            // 注意 checkSessionAchievements(1,0,1,"normal") 会连带解锁
+            // PERFECT_SESSION（1 对 0 错 = 整场全对）—— 所以显式 tryUnlock 只列
+            // WORDS_25 / STREAK_3，计数却是 FIRST_WORD + PERFECT_SESSION +
+            // WORDS_25 + STREAK_3 = 4。断言按真实链路写 4。
+            stubStats(30, 0, 1);
+            manager.checkSessionAchievements(player, 1, 0, 1, "normal"); // FIRST_WORD + PERFECT_SESSION
+            manager.tryUnlock(player, Achievement.WORDS_25);
+            manager.tryUnlock(player, Achievement.STREAK_3);
+            assertEquals(Integer.valueOf(4), manager.getUnlockedCountIfKnown(player));
+            assertEquals(Boolean.TRUE, manager.hasAchievementIfKnown(player, Achievement.FIRST_WORD));
+
+            // C1 的 0 基契约零改动：旧两态方法仍绿。
+            assertEquals(4, manager.getUnlockedCount(player));
+            assertTrue(manager.hasAchievement(player, Achievement.FIRST_WORD));
+        }
     }
 
     // ==================================================================
-    //  D. 金币读失败（两态 getCoinsEarned）的方向验证
+    //  D. 金币读失败（两态 getCoinsEarnedCents）的方向验证
     // ==================================================================
 
     @Nested
-    @DisplayName("组 D —— getCoinsEarned 的 0 与失败：只延后，绝不撤销")
+    @DisplayName("组 D —— getCoinsEarnedCents 的 0 与失败：只延后，绝不撤销")
     class CoinsReadFailureDirection {
 
         /**
          * 独立复核上一轮的结论：{@code AchievementManager:503} 仍用两态
-         * {@code getCoinsEarned}（失败折成 0），而这个 0 只会导致<b>本次不解锁</b>，
+         * {@code getCoinsEarnedCents}（失败折成 0），而这个 0 只会导致<b>本次不解锁</b>，
          * 不会撤销既有解锁 —— 因为 {@code tryUnlock} 的 {@code unlocked.contains} 短路在前，
          * 且全类没有 {@code unlocked.remove(单条)}。
          */
@@ -703,15 +779,15 @@ class AchievementManagerLogicTest {
         @DisplayName("D1：金币读失败折成 0 → 已解锁的 COINS_500 保留、未达标的 COINS_5000 不解锁")
         void coinsZeroDoesNotRevoke() throws Exception {
             stubStats(100, 0, 5);
-            insertCoins(600);
+            insertCoins(60_000L);
             manager.checkSessionAchievements(player, 1, 0, 1, "normal");
             assertTrue(manager.hasAchievement(player, Achievement.COINS_500), "600 金币应解锁 COINS_500");
             long rowsBefore = achievementRows();
             assertTrue(rowsBefore >= 1, "至少应写入 COINS_500 一行");
 
-            // 模拟两态读失败：getCoinsEarned 折成 0（真实实现 catch SQLException 后返回 0）
+            // 模拟两态读失败：getCoinsEarnedCents 折成 0（真实实现 catch SQLException 后返回 0）
             DatabaseManager collapsingDb = mock(DatabaseManager.class);
-            when(collapsingDb.getCoinsEarned(player)).thenReturn(0L);
+            when(collapsingDb.getCoinsEarnedCents(player)).thenReturn(0L);
             when(plugin.getDatabaseManager()).thenReturn(collapsingDb);
 
             manager.checkSessionAchievements(player, 1, 0, 1, "normal");
@@ -727,12 +803,12 @@ class AchievementManagerLogicTest {
         @DisplayName("D2：金币真值归零也不撤销已解锁的 COINS_500")
         void realZeroDoesNotRevoke() throws Exception {
             stubStats(100, 0, 5);
-            insertCoins(500);
+            insertCoins(50_000L);
             manager.checkSessionAchievements(player, 1, 0, 1, "normal");
             assertTrue(manager.hasAchievement(player, Achievement.COINS_500));
 
             long rowsBefore = achievementRows();
-            insertCoins(0);   // 真值归零（例如管理员清账）
+            insertCoins(0L);   // 真值归零（例如管理员清账）
             manager.checkSessionAchievements(player, 1, 0, 1, "normal");
             assertTrue(manager.hasAchievement(player, Achievement.COINS_500),
                     "余额归零不得回撤成就 —— 成就语义是「曾经达成」");
@@ -750,7 +826,7 @@ class AchievementManagerLogicTest {
 
         private void seedFullData() throws Exception {
             stubStats(42, 8, 7);                       // 共 50 题，正确率 84%
-            insertCoins(1234);
+            insertCoins(123_400L);
             when(dataStore.getConversationCount(player)).thenReturn(31);
             when(dataStore.getWrongBookCleared(player)).thenReturn(2);
             LocalDate today = LocalDate.now();
@@ -777,7 +853,8 @@ class AchievementManagerLogicTest {
             assertEquals(7, progressOf(snap, Achievement.SESSIONS_50)[0]);
             assertEquals(50, progressOf(snap, Achievement.SESSIONS_50)[1]);
 
-            assertEquals(1234, progressOf(snap, Achievement.COINS_500)[0], "金币取自 total_coins_earned");
+            // 夹具插 123_400 分（1234 元）→ 读侧 /100 整除回元，进度观感与 D6 前一致。
+            assertEquals(1234, progressOf(snap, Achievement.COINS_500)[0], "金币进度取自 total_coins_earned_cents /100（元口径观感不变）");
             assertEquals(500, progressOf(snap, Achievement.COINS_500)[1]);
             assertEquals(1234, progressOf(snap, Achievement.COINS_5000)[0]);
             assertEquals(5000, progressOf(snap, Achievement.COINS_5000)[1]);
@@ -861,7 +938,7 @@ class AchievementManagerLogicTest {
         void coinsFailureOnlyZeroesCoins() {
             stubStats(42, 8, 7);
             DatabaseManager throwingDb = mock(DatabaseManager.class);
-            when(throwingDb.getCoinsEarned(player)).thenThrow(new RuntimeException("coins db down"));
+            when(throwingDb.getCoinsEarnedCents(player)).thenThrow(new RuntimeException("coins db down"));
             when(plugin.getDatabaseManager()).thenReturn(throwingDb);
             when(dataStore.getConversationCount(player)).thenReturn(31);
             when(dataStore.getWrongBookCleared(player)).thenReturn(2);

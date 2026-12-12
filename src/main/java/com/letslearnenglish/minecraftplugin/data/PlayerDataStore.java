@@ -2671,7 +2671,7 @@ public class PlayerDataStore {
      *
      * <p><b>线程契约</b>：同步阻塞在调用线程，DB 读取经
      * {@link DatabaseManager#withConnection} 走 {@code connectionLock}（与
-     * {@code getPlayerStats} / {@code getCoinsEarned} 同级成本）。PAPI 的 30s 值缓存
+     * {@code getPlayerStats} / {@code getCoinsEarnedCents} 同级成本）。PAPI 的 30s 值缓存
      * 使这里每 (玩家, 占位符, 视角) 最多每 30s 触发一次。
      *
      * @param playerId 目标玩家（非 null）
@@ -3077,7 +3077,7 @@ public class PlayerDataStore {
 
     /**
      * R-47：{@link #getAuthoritativeRank(UUID)} 的<b>三态</b>版 —— 「读失败」不再与
-     * 「确实不在榜上」同形（照 {@link RankedPlayersLoad} / {@code CoinsEarnedRead} 范式）。
+     * 「确实不在榜上」同形（照 {@link RankedPlayersLoad} / {@code CoinsCentsRead} 范式）。
      *
      * <h2>为什么必须三态</h2>
      * 两态版把两种完全不同的结论折成同一个 {@code -1}：
@@ -3090,7 +3090,7 @@ public class PlayerDataStore {
      * </ul>
      * {@code %lle_rank%} 改成异步补读后，第一次失败会被写进 PAPI 侧缓存并持续一个窗口 ——
      * 把「不知道」冻成「未上榜」正是本仓反复修过的那类缺陷（见
-     * {@code CoinsEarnedFailureDirectionTest} 对 {@code getCoinsEarned} 的同类裁定）。
+     * {@code CoinsEarnedFailureDirectionTest} 对 {@code getCoinsEarnedCents} 的同类裁定）。
      *
      * <h2>异常口径</h2>
      * {@code SQLException} 由 {@link DatabaseManager#withConnection} 记 WARNING 后返回
@@ -3151,7 +3151,7 @@ public class PlayerDataStore {
      * R-47：{@link #getAuthoritativeRankWithStatus(UUID)} 的三态结果。
      *
      * <p>形状照 {@link RankedPlayersLoad}(entries, readFailed) 与
-     * {@code DatabaseManager.CoinsEarnedRead}(result, value)：<b>读失败时 {@code rank}
+     * {@code DatabaseManager.CoinsCentsRead}(result, value)：<b>读失败时 {@code rank}
      * 不可信</b>，调用方必须先看 {@link #readFailed()} 再看 {@link #rank()}，不得把它
      * 当成「不在榜上」使用。
      *

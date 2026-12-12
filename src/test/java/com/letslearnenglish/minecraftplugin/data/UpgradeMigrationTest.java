@@ -496,9 +496,12 @@ class UpgradeMigrationTest {
          * <p>本用例把 {@code player_data} 退化成<b>更早</b>的形状（只有 1.0.0 那批列），
          * 验证补列之后金币账不再撞 {@code no such column}。这条是「从 1.0.0 升上来」
          * 这个视角最直接的正面证据。
+         *
+         * <p>D6 修复后口径：金币写入按<b>分</b>（250 元 = 25000 分），读侧
+         * {@code getCoinsEarnedCents}；同时断言旧元列仍是 250（冻结——迁移回填的源）。
          */
         @Test
-        @DisplayName("1.0.0 形状的 player_data（无 total_coins_*）→ 补列后金币写入可用")
+        @DisplayName("1.0.0 形状的 player_data（无 total_coins_*）→ 补列后金币（分）写入可用，元列冻结为 0")
         void oneZeroZeroPlayerDataGainsCoinColumns(@TempDir Path dir) throws Exception {
             newLegacyDb(dir);
             // 退化成 1.0.0：连 total_coins_earned / total_coins_spent 都没有
@@ -519,27 +522,31 @@ class UpgradeMigrationTest {
 
             DatabaseManager db = boot(dir, LEGACY_DB);
 
-            // 真跑一条金币写入（生产路径：recordCoinsEarned → adjustCoins 的 UPSERT）——
+            // 真跑一条金币写入（生产路径：recordCoinsEarnedCents → adjustCoins 的 UPSERT）——
             // 不是只看列在不在。返回值就是「这次写库有没有成功」的真源（R11 起有 boolean）。
-            assertTrue(db.recordCoinsEarned(PLAYER, 250.0),
-                    "金币流水写入必须成功。缺 total_coins_earned 列时 SQLite 在 prepare 阶段就抛 "
+            // D6 后单位是分：250.0 元 = 25000 分。
+            assertTrue(db.recordCoinsEarnedCents(PLAYER, 25_000L),
+                    "金币流水写入必须成功。缺 total_coins_earned_cents 列时 SQLite 在 prepare 阶段就抛 "
                             + "`no such column`，adjustCoins 把它吞成 WARNING 并返回 false —— "
                             + "而玩家照常答题、金币照常「发放」，账本却一条没记。");
-            assertEquals(250L, db.getCoinsEarned(PLAYER),
-                    "补列后 total_coins_earned 必须可写可读");
+            assertEquals(25_000L, db.getCoinsEarnedCents(PLAYER),
+                    "补列后 total_coins_earned_cents 必须可写可读（250 元 = 25000 分）");
 
             // 旧学习分不得被金币补列逻辑改动 —— 用独立连接直读，不走被测 getter。
             try (Connection c = open(dir, LEGACY_DB);
                  PreparedStatement ps = c.prepareStatement(
-                         "SELECT total_score, total_coins_earned FROM " + PREFIX
+                         "SELECT total_score, total_coins_earned, total_coins_earned_cents FROM " + PREFIX
                                  + "player_data WHERE uuid = ?")) {
                 ps.setString(1, PLAYER.toString());
                 try (ResultSet rs = ps.executeQuery()) {
                     assertTrue(rs.next(), "金币写入不该删掉这一行");
                     assertEquals(500L, rs.getLong("total_score"),
                             "旧的学习分不得被金币补列逻辑改动");
-                    assertEquals(250L, rs.getLong("total_coins_earned"),
-                            "账本真实落库值（不信 getter，直读库）");
+                    // 1.0.0 库没有元值可迁移 → 补出来的元列默认 0 且冻结；cents 已由本用例写入。
+                    assertEquals(0L, rs.getLong("total_coins_earned"),
+                            "冻结的旧元列保持补列默认值 0（1.0.0 库无元值可保值）");
+                    assertEquals(25_000L, rs.getLong("total_coins_earned_cents"),
+                            "账本真实落库值（分，不信 getter，直读库）");
                 }
             }
         }
